@@ -68,12 +68,25 @@ def install_scheduler(cls):
             if not hasattr(self,'_qbench_outputs'):self._qbench_outputs={}
             if o.total_num_scheduled_tokens>0:self._qbench_outputs[id(o)]=(seq,time.monotonic())
             emit('batch_dispatched',batch_id=seq,scheduled_tokens=dict(o.num_scheduled_tokens),total_tokens=o.total_num_scheduled_tokens)
+            # r_g depletion-speed feed (2026-11-25): the per-step scheduled-token
+            # count IS the GPU lane's service rate; lane_costs.gpu_rate_state
+            # prefers this window over first-output events, which never fire on
+            # prefill-only protocols (max_tokens=1 requests retire first).
+            # Inert unless QBENCH_EMPIRICAL_LANES=1; requires QBENCH_TRACE_DIR
+            # (set in every study cell; asserted by env_gate.py).
+            if o.total_num_scheduled_tokens>0:
+                from vllm.v1.study_queue import lane_costs as _lane_costs
+                _lane_costs.note_gpu_work(time.monotonic(), o.total_num_scheduled_tokens)
         snapshot(self,'after_schedule');return o
     @functools.wraps(original_output)
     def output(self,scheduler_output,model_runner_output,*a,**kw):
         if enabled() and scheduler_output.total_num_scheduled_tokens>0:
             b,t=self._qbench_outputs.pop(id(scheduler_output))
-            emit('batch_output_available',batch_id=b,scheduled_tokens=dict(scheduler_output.num_scheduled_tokens),host_dispatch_to_output_s=time.monotonic()-t,pure_gpu_time=False)
+            _t_out=time.monotonic()
+            emit('batch_output_available',batch_id=b,scheduled_tokens=dict(scheduler_output.num_scheduled_tokens),host_dispatch_to_output_s=_t_out-t,pure_gpu_time=False)
+            # v7.6 busy-time r_g feed (inert unless QBENCH_DEPLETION_BUSY=1)
+            from vllm.v1.study_queue import lane_costs as _lane_costs
+            _lane_costs.note_gpu_batch(t, _t_out, scheduler_output.total_num_scheduled_tokens)
         result=original_output(self,scheduler_output,model_runner_output,*a,**kw);snapshot(self,'after_output');return result
     cls.add_request=add;cls.schedule=schedule;cls.update_from_output=output
 
@@ -96,6 +109,17 @@ def install_connector(cls):
     def ack(self,request,*,failed):
         result=original_ack(self,request,failed=failed)
         phase(request.request_id,'transfer_failed' if failed else 'gpu_ready',accepted_prefix_credit=request.num_computed_tokens)
+        # avgk realized-k harvest feed (2026-11-26 ~00:30Z): the ack is the
+        # authoritative measurement point -- the snapshot view structurally
+        # misses realized k (P-leg requests leave the view between two
+        # decisions). Inert unless the request was registered by an avgk
+        # FETCH decision; never blocks the platform call.
+        try:
+            from vllm.v1.study_queue import codeplete as _codeplete
+            _codeplete.note_realized_k(request.request_id,
+                                       int(request.num_computed_tokens or 0))
+        except Exception:
+            pass
         return result
     cls.get_num_new_matched_tokens=lookup;cls.update_state_after_alloc=alloc;cls.observe_remote_kv_result=ack
 
