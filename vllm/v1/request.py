@@ -384,6 +384,10 @@ class RequestStatus(enum.IntEnum):
     FINISHED_IGNORED = enum.auto()
     FINISHED_ERROR = enum.auto()
     FINISHED_REPETITION = enum.auto()
+    # study v3 (P/D shared-storage handoff): storage hit below the
+    # request's cache_hit_threshold; finish without prefill compute so the
+    # router can redirect to a prefill engine. See FinishReason.CACHE_THRESHOLD.
+    FINISHED_CACHE_THRESHOLD = enum.auto()
 
     def __str__(self) -> str:
         return self.name
@@ -409,4 +413,5 @@ _FINISHED_REASON_MAP = {
     RequestStatus.FINISHED_ERROR: FinishReason.ERROR,
     RequestStatus.WAITING_FOR_STREAMING_REQ: FinishReason.STOP,
     RequestStatus.FINISHED_REPETITION: FinishReason.REPETITION,
+    RequestStatus.FINISHED_CACHE_THRESHOLD: FinishReason.CACHE_THRESHOLD,
 }

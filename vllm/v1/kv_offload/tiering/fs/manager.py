@@ -49,6 +49,7 @@ from vllm.v1.kv_offload.tiering.base import (
     SecondaryTierManager,
     TransferJob,
 )
+from vllm.v1.kv_offload.tiering.fs import io as fs_io
 from vllm.v1.kv_offload.tiering.fs.io import (
     batch_load_block,
     batch_store_block,
@@ -205,8 +206,21 @@ class FileSystemTierManager(SecondaryTierManager):
             n_write_threads,
             thread_name_prefix="vllm_kv_py_fs",
         )
+        self._read_threads = n_read_threads
+        self._write_threads = n_write_threads
 
         self._lookup_manager = FsAsyncLookupManager(tier=self, tier_type=self.tier_type)
+
+    def describe_io_backend(self) -> dict[str, bool | int]:
+        """Report the selected implementation and actual filesystem probe result."""
+        return {
+            "compiled_load_store": fs_io._HAS_FSIO_C,
+            "compiled_lookup": _HAS_BATCH_LOOKUP_C,
+            "o_direct": self._use_o_direct,
+            "block_size_bytes": self._block_size,
+            "read_priority_threads": self._read_threads,
+            "write_priority_threads": self._write_threads,
+        }
 
     @override
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
@@ -224,13 +238,17 @@ class FileSystemTierManager(SecondaryTierManager):
         keys = list(job_metadata.keys)
         if self.events is not None:
             self._store_job_keys[job_metadata.job_id] = keys
+        from vllm.v1.study_queue.physical_fs import observed_batch_write
+        from vllm.v1.study_queue.trace import emit
+        emit("physical_fs_write_queued", job_id=job_metadata.job_id, blocks=len(keys), logical_bytes=len(keys)*self._block_size)
         task = functools.partial(
-            batch_store_block,
+            observed_batch_write, batch_store_block,
             [self.file_mapper.get_file_name(key) for key in keys],
             self._primary_kv_view,
             [int(cid) * self._block_size for cid in job_metadata.chunk_ids],
             self._block_size,
             self._use_o_direct,
+            job_id=job_metadata.job_id,
         )
         self._job_block_counts[job_metadata.job_id] = len(keys)
         self._pool.enqueue_store(job_metadata.job_id, 1, [task])
@@ -246,14 +264,21 @@ class FileSystemTierManager(SecondaryTierManager):
         paths = [self.file_mapper.get_file_name(key) for key in keys]
         offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
 
+        from vllm.v1.study_queue.trace import phase
+        from vllm.v1.study_queue.trace import emit
+        emit("physical_fs_read_queued", request_id=job_metadata.req_context.req_id, job_id=job_id, blocks=len(keys), logical_bytes=len(keys)*self._block_size)
+        phase(job_metadata.req_context.req_id, "fs_queued", job_id=job_id)
+
         def load_task() -> None:
             try:
-                batch_load_block(
-                    paths,
+                from vllm.v1.study_queue.physical_fs import observed_batch_read
+                observed_batch_read(
+                    batch_load_block, paths,
                     self._primary_kv_view,
                     offsets,
                     self._block_size,
                     self._use_o_direct,
+                    request_id=job_metadata.req_context.req_id, job_id=job_id,
                 )
             except OSError as exc:
                 # Runs on the pool worker thread. Record how many blocks loaded

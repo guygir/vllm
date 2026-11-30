@@ -33,7 +33,14 @@ PauseMode = Literal["abort", "wait", "keep"]
 
 # These are possible values of RequestOutput.finish_reason,
 # so form part of the external API.
-FINISH_REASON_STRINGS = ("stop", "length", "abort", "error", "repetition")
+FINISH_REASON_STRINGS = (
+    "stop",
+    "length",
+    "abort",
+    "error",
+    "repetition",
+    "cache_threshold",
+)
 
 EEP_NOTIFICATION_CALL_ID = -1
 
@@ -64,6 +71,11 @@ class FinishReason(enum.IntEnum):
     ABORT = 2
     ERROR = 3
     REPETITION = 4
+    # study v3 (P/D shared-storage handoff): the storage tiers delivered
+    # fewer prefix tokens than the request's cache_hit_threshold demanded.
+    # The router (EPP / sidecar) redirects the request to a prefill engine
+    # and re-issues it against decode with the threshold removed.
+    CACHE_THRESHOLD = 5
 
     def __str__(self):
         return FINISH_REASON_STRINGS[self.value]

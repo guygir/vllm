@@ -576,6 +576,24 @@ class KVConnectorBase_V1(ABC):
         """
         return
 
+    def wants_scheduler_queue_snapshot(self) -> bool:
+        """Opt into read-only scheduler observations; disabled by default."""
+        return False
+
+    def observe_prompt_dispatch(self, rows):
+        return
+
+    def observe_scheduler_queue(self, snapshot: dict) -> None:
+        """Receive a detached snapshot; implementations must not mutate it."""
+        return
+
+    def observe_remote_kv_result(self, request: "Request", *, failed: bool) -> None:
+        """Observe core-scheduler KV acceptance after invalid-block handling.
+
+        Optional instrumentation only; the default does not change scheduling.
+        """
+        return
+
     def request_finished(
         self,
         request: "Request",

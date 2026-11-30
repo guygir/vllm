@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict, deque
 from collections.abc import Iterable
@@ -240,6 +241,21 @@ class Scheduler(SchedulerInterface):
         # update_from_output.
         self.grammar_compile_error_reqs: set[str] = set()
         self.encoder_cache_mismatch_reqs: set[str] = set()
+
+        # study v3 (P/D shared-storage handoff): requests whose storage hit
+        # fell below their kv_transfer_params.cache_hit_threshold. Finished
+        # in update_from_output with finish_reason="cache_threshold" so the
+        # router can redirect them to a prefill engine.
+        self.cache_threshold_req_ids: set[str] = set()
+
+        # study v3 (P-leg flush barrier): req_id -> (client_index,
+        # finish_reason, stop_reason, kv_transfer_params,
+        # ec_transfer_params, hold_started). Requests whose
+        # kv_transfer_params.flush_kv_store is set finish engine-side but
+        # their client-visible finish is held until the KV connector
+        # reports their store jobs drained (KV durable in the shared
+        # store), so the decode engine's lookup cannot race the write.
+        self.flush_holding: dict[str, tuple] = {}
 
         # Encoder-related.
         # Calculate encoder cache size if applicable
@@ -530,6 +546,18 @@ class Scheduler(SchedulerInterface):
         self, request: Request
     ) -> tuple[KVCacheBlocks, int, int, bool]:
         connector = self.connector
+        if os.environ.get("QBENCH_NO_LOCAL_REUSE") == "1":
+            # Clean-measurement mode: no local GPU radix reuse. Every request
+            # either recomputes (DIRECT) or loads its prefix from the storage
+            # tier (FETCH). Also keeps the routing geometry contract static
+            # (u == 0), so walk finalization timing cannot cause geometry
+            # invalidation. Write-through and storage matching unaffected.
+            return (
+                self.kv_cache_manager.empty_kv_cache_blocks,
+                0,
+                0,
+                False,
+            )
         if connector is not None and connector.supports_divergent_local_hybrid_hits:
             return self.kv_cache_manager.get_computed_blocks_for_connector(request)
 
@@ -561,6 +589,13 @@ class Scheduler(SchedulerInterface):
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
         self.current_step += 1
+        if os.environ.get("QBENCH_EMPIRICAL_LANES") == "1":
+            from vllm.v1.study_queue import lane_costs as _lane_costs
+            _emp_now = time.monotonic()
+            for _emp_rid, _emp_req in self.requests.items():
+                if _emp_req.num_output_tokens == 1:
+                    _lane_costs.note_first_output(
+                        _emp_rid, _emp_now, _emp_req.num_computed_tokens)
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -945,11 +980,30 @@ class Scheduler(SchedulerInterface):
                         block_aligned_local = (
                             num_new_local_computed_tokens - partial_tail
                         )
+                        if self.connector.wants_scheduler_queue_snapshot():
+                            from vllm.v1.core.sched.routing_queue_observer import capture
+                            self.connector.observe_scheduler_queue(capture(
+                                self, request_id,
+                                selected=num_scheduled_tokens,
+                                token_budget=token_budget,
+                                input_budget=input_budget,
+                                skipped_holding=step_skipped_kv_holding,
+                                skipped_waiting=step_skipped_waiting,
+                                local_hit_tokens=num_new_local_computed_tokens,
+                                captured_at=time.monotonic(),
+                            ))
                         ext_tokens, load_kv_async = (
                             self.connector.get_num_new_matched_tokens(
                                 request, block_aligned_local
                             )
                         )
+                        if getattr(request, "cache_threshold_shortfall", False):
+                            # study v3: storage hit below cache_hit_threshold.
+                            # Do not allocate or prefill; finish in
+                            # update_from_output with cache_threshold.
+                            self.cache_threshold_req_ids.add(request_id)
+                            skip_request(request_queue)
+                            continue
                         if request.skip_reading_prefix_cache:
                             ext_tokens, load_kv_async = 0, False
 
@@ -1344,6 +1398,35 @@ class Scheduler(SchedulerInterface):
             if step_skipped_waiting:
                 self.waiting.prepend_requests(step_skipped_waiting)
 
+            # Discovery-priority tick (env-gated QBENCH_DISCOVERY_PRIORITY=1):
+            # advance the connector's routing-metadata walk for WAITING
+            # requests even in steps that admitted nothing, so discovery
+            # overlaps the admission wait instead of starving behind a full
+            # compute batch. Metadata only: no allocation, no admission,
+            # no KV transfer.
+            if (self.connector is not None
+                    and getattr(self.connector, "advance_discovery", None)
+                    and os.environ.get("QBENCH_DISCOVERY_PRIORITY") == "1"):
+                _tick_seen: set[str] = set()
+                _tick_queue = (list(self.kv_holding_waiting)
+                               + list(self.waiting)
+                               + list(self.deferred_waiting))
+                for _tick_req in _tick_queue[:32]:
+                    _tick_rid = _tick_req.request_id
+                    if _tick_rid in _tick_seen:
+                        continue
+                    _tick_seen.add(_tick_rid)
+                    if (_tick_req.num_computed_tokens != 0
+                            or _tick_req.status is not RequestStatus.WAITING
+                            or _tick_req.skip_reading_prefix_cache):
+                        continue
+                    _, _tick_local, _, _ = self._get_local_prefix_cache_hit(
+                        _tick_req
+                    )
+                    self.connector.advance_discovery(
+                        _tick_req, _tick_local - _tick_local % self.block_size
+                    )
+
             # DP prefill balancing: on a step that admitted prefills (release),
             # record whether it was capacity-bound.
             if not defer_prefills:
@@ -1511,6 +1594,11 @@ class Scheduler(SchedulerInterface):
         # write KV and have their output processed later in update_from_output).
         if self.defer_block_free and total_num_scheduled_tokens > 0:
             self.sched_step_seq += 1
+
+        if self.connector is not None and self.connector.wants_scheduler_queue_snapshot():
+            from vllm.v1.core.sched.prompt_dispatch_observer import capture_dispatch
+            self.connector.observe_prompt_dispatch(capture_dispatch(
+                self.requests, scheduler_output.num_scheduled_tokens))
 
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
@@ -2181,6 +2269,45 @@ class Scheduler(SchedulerInterface):
                             prefill_stats.num_cached_tokens
                         )
 
+                    if getattr(request, "flush_kv_store_pending", False):
+                        _pend = (
+                            self.connector.has_pending_store_for_request(req_id)
+                            if self.connector is not None
+                            and callable(
+                                getattr(
+                                    self.connector,
+                                    "has_pending_store_for_request",
+                                    None,
+                                )
+                            )
+                            else None
+                        )
+                        logger.warning(
+                            "FLUSHDBG stop req=%s flag=True pending=%s",
+                            req_id,
+                            _pend,
+                        )
+                    if (
+                        getattr(request, "flush_kv_store_pending", False)
+                        and _pend
+                    ):
+                        # study v3 (P-leg flush barrier): hold the
+                        # client-visible finish until the KV written for
+                        # this request is durable in the shared store; the
+                        # tokens themselves were already emitted above.
+                        logger.warning("FLUSHDBG hold engaged req=%s", req_id)
+                        self.flush_holding[req_id] = (
+                            request.client_index,
+                            finish_reason,
+                            request.stop_reason,
+                            kv_transfer_params,
+                            ec_transfer_params,
+                            time.monotonic(),
+                        )
+                        finish_reason = None
+                        kv_transfer_params = None
+                        ec_transfer_params = None
+
                 if status_before_stop == RequestStatus.RUNNING:
                     stopped_running_reqs.add(request)
                 else:
@@ -2265,6 +2392,65 @@ class Scheduler(SchedulerInterface):
                         trace_headers=request.trace_headers,
                     )
                 )
+
+        # study v3 (P/D shared-storage handoff): requests whose storage hit
+        # fell below kv_transfer_params.cache_hit_threshold finish here with
+        # finish_reason="cache_threshold" (no tokens generated); the router
+        # redirects them to a prefill engine.
+        if self.cache_threshold_req_ids:
+            threshold_reqs = self.finish_requests(
+                self.cache_threshold_req_ids,
+                RequestStatus.FINISHED_CACHE_THRESHOLD,
+            )
+            self.cache_threshold_req_ids.clear()
+            for request in threshold_reqs:
+                outputs[request.client_index].append(
+                    EngineCoreOutput(
+                        request_id=request.request_id,
+                        new_token_ids=[],
+                        finish_reason=request.get_finished_reason(),
+                        events=request.take_events(),
+                        trace_headers=request.trace_headers,
+                    )
+                )
+
+        # study v3 (P-leg flush barrier): release held finishes once the
+        # request's store jobs have drained (or after a bounded wait, so a
+        # lost/cancelled job cannot hang the response forever).
+        if self.flush_holding:
+            for req_id in list(self.flush_holding):
+                (
+                    held_client_index,
+                    held_reason,
+                    held_stop_reason,
+                    held_params,
+                    held_ec_params,
+                    hold_started,
+                ) = self.flush_holding[req_id]
+                drained = self.connector is None or not callable(
+                    getattr(
+                        self.connector, "has_pending_store_for_request", None
+                    )
+                ) or not self.connector.has_pending_store_for_request(req_id)
+                if drained or (time.monotonic() - hold_started) > 10.0:
+                    if not drained:
+                        logger.warning(
+                            "flush barrier for request %s timed out after "
+                            "%.1fs; releasing finish (KV may not be durable)",
+                            req_id,
+                            time.monotonic() - hold_started,
+                        )
+                    del self.flush_holding[req_id]
+                    outputs[held_client_index].append(
+                        EngineCoreOutput(
+                            request_id=req_id,
+                            new_token_ids=[],
+                            finish_reason=held_reason,
+                            stop_reason=held_stop_reason,
+                            kv_transfer_params=held_params,
+                            ec_transfer_params=held_ec_params,
+                        )
+                    )
 
         # KV Connector: update state for finished KV Transfers.
         if kv_connector_output:
@@ -3058,7 +3244,8 @@ class Scheduler(SchedulerInterface):
         """
         assert self.connector is not None
 
-        if request.request_id in self.failed_recving_kv_req_ids:
+        load_failed = request.request_id in self.failed_recving_kv_req_ids
+        if load_failed:
             # Request had KV load failures; num_computed_tokens was already
             # updated in _update_requests_with_invalid_blocks
             if request.num_computed_tokens:
@@ -3095,6 +3282,7 @@ class Scheduler(SchedulerInterface):
         elif request.num_computed_tokens == request.num_tokens:
             request.num_computed_tokens = request.num_tokens - 1
         self.finished_recving_kv_req_ids.remove(request.request_id)
+        self.connector.observe_remote_kv_result(request, failed=load_failed)
 
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
         """Returns True if scheduling of this request should proceed, False if
@@ -3357,3 +3545,7 @@ class Scheduler(SchedulerInterface):
         self.failed_recving_kv_req_ids |= async_failed_req_ids
         # Return sync affected IDs to skip in update_from_output
         return sync_failed_req_ids
+
+# Study-only opt-in instrumentation; no policy change.
+from vllm.v1.study_queue.trace import install_scheduler as _q_install_scheduler
+_q_install_scheduler(Scheduler)

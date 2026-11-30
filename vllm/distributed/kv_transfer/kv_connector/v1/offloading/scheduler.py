@@ -1,8 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import json
+import math
+import os
 import time
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass, field, replace
+import uuid
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field, replace
 from itertools import chain, islice
 from typing import Any, NamedTuple
 
@@ -56,10 +60,23 @@ from vllm.v1.kv_offload.base import (
     TierMatcher,
     make_offload_key,
 )
+from vllm.v1.kv_offload.tiering.manager import TieringOffloadingManager
+from vllm.v1.kv_offload.tiering.routing_policy import (
+    FixedWeightConfig,
+    RoutingAction,
+    RoutingContext,
+    RoutingDeploymentConfig,
+    RoutingEstimate,
+)
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 
 logger = init_logger(__name__)
+
+# TICKPORT1 (upstream 81755dd7e6): lookups run per step for waiting
+# requests the scheduler did not reach. Each one scans the request's
+# whole prefix on the scheduler thread.
+_MAX_LOOKUP_ADVANCES_PER_STEP = 32
 
 KV_LOAD_TIERS_KEY = "kv_load_tiers"
 MATCHER_MEDIUM_KEY = "medium"
@@ -77,6 +94,8 @@ class TransferJobStatus:
     # Offload keys this job covers; passed to manager.complete_*().
     keys: set[OffloadKey]
     is_store: bool
+    routing_attempt_id: int | None = None
+    routing_observed_invalid_blocks: set[int] = field(default_factory=set)
     # Store source blocks fenced after the request finishes.
     deferred_fence_block_ids: list[int] | None = None
     # Store source blocks fenced when the transfer is created.
@@ -380,6 +399,18 @@ class RequestOffloadState:
     partial_tail_boundary: int | None = None
     # True once on_request_finished has been signaled to the manager.
     finished_signaled: bool = False
+    routing_attempt: int = -1
+    routing_context: RoutingContext | None = None
+    routing_limit: int | None = None
+    routing_started: float | None = None
+    routing_abandoned: bool = False
+    routing_action: RoutingAction | None = None
+    routing_native: bool = False
+    routing_reason: str | None = None
+    routing_estimate: RoutingEstimate | None = None
+    routing_recorded: tuple[int, str] | None = None
+    routing_ack: tuple[int, int | None, bool] | None = None
+    routing_stream_snapshot: dict | None = None
 
     def __post_init__(self) -> None:
         self.group_states = tuple(
@@ -607,6 +638,11 @@ class OffloadingConnectorScheduler:
         )
 
         self._req_status: dict[ReqId, RequestOffloadState] = {}
+        # TICKPORT1: requests not yet looked up, or whose last lookup
+        # deferred, in the order the end-of-step tick advances them.
+        self._lookups_to_advance: dict[ReqId, None] = {}
+        # TICKPORT1: requests the scheduler looked up in the current step.
+        self._looked_up_this_step: set[ReqId] = set()
         self._current_batch_load_jobs: dict[int, TransferJob] = {}
         self._current_batch_jobs_to_flush: set[int] = set()
         # GPU block IDs allocated in the current engine step
@@ -623,6 +659,11 @@ class OffloadingConnectorScheduler:
         # active jobs.
         self._stale_job_threshold: int = 0
         self._jobs: dict[int, TransferJobStatus] = {}
+        # study v3 (P-leg flush barrier): req_id -> in-flight store job
+        # count, so the core scheduler can hold a request's finish until
+        # its KV is durable in the shared store (the router's P_prefill
+        # leg sets kv_transfer_params.flush_kv_store).
+        self._pending_store_reqs: dict[ReqId, int] = {}
 
         # block_id -> pending store job_ids. Used to track jobs that needs
         # flushing in case a block is re-allocated by the KV cache manager.
@@ -632,6 +673,506 @@ class OffloadingConnectorScheduler:
         self._block_id_to_pending_jobs: dict[int, set[int]] = {}
 
         self._events_tracker = OffloadingEventsTracker(spec.kv_events_config)
+        self._routing_config: FixedWeightConfig | None = None
+        self._routing_estimator: (
+            Callable[[RoutingContext], RoutingEstimate | None] | None
+        ) = None
+        self._stream_calibration = None
+        self._routing_model_id = ""
+        self._routing_discovery_timeout = 0.0
+        self._routing_topology_supported = (
+            vllm_config.parallel_config.decode_context_parallel_size == 1
+        )
+        self._routing_run_id = "internal-api"
+        self._routing_clock_domain = f"{os.getpid()}:{uuid.uuid4().hex}"
+        self._routing_sequence = 0
+        self._routing_sealed = False
+        extra = getattr(spec.config, "extra_config", {})
+        raw = extra.get("adaptive_routing") if isinstance(extra, Mapping) else None
+        deployment = RoutingDeploymentConfig.parse(raw)
+        if deployment is not None:
+            model = vllm_config.model_config
+            if not isinstance(model.revision, str) or not model.revision:
+                raise ValueError("Adaptive routing requires an explicit model revision")
+            if deployment.model_id != f"{model.model}@{model.revision}":
+                raise ValueError(
+                    "Adaptive routing model identity does not match deployment"
+                )
+            self._routing_run_id = deployment.run_id
+            self.configure_routing(
+                deployment.policy,
+                deployment.model_id,
+                lambda context: None,
+                discovery_timeout_seconds=deployment.discovery_timeout_seconds,
+                capture_path=deployment.capture_path,
+            )
+            if deployment.cost_model is not None:
+                cost_model = deployment.cost_model
+                weight = deployment.policy.weight
+                self.set_routing_estimator(
+                    lambda context: cost_model.estimate(
+                        context, weight, now=time.monotonic()
+                    )
+                )
+
+        self._native_queue_observer = (
+            extra.get("routing_queue_observer", False)
+            if isinstance(extra, Mapping) else False)
+        if type(self._native_queue_observer) is not bool:
+            raise ValueError("routing_queue_observer must be boolean")
+        if self._native_queue_observer and self._routing_config is None:
+            raise ValueError("Queue observer requires configured routing capture")
+
+        stream_raw = extra.get("routing_stream") if isinstance(extra, Mapping) else None
+        if stream_raw is not None:
+            from vllm.v1.kv_offload.tiering.routing_stream import StreamCalibration
+            if deployment is None or deployment.cost_model is not None:
+                raise ValueError("Stream routing requires fixed routing without cost_model")
+            if (vllm_config.scheduler_config.policy != "fcfs"
+                    or len(self.config.kv_group_configs) != 1
+                    or vllm_config.parallel_config.world_size != 1):
+                raise ValueError("Stream pilot supports FCFS, one KV group, one worker")
+            self._stream_calibration = StreamCalibration.parse(stream_raw)
+            self.set_routing_estimator(self._estimate_stream)
+
+        self._online_shadow = None
+        shadow_raw = extra.get("routing_online_shadow") if isinstance(extra, Mapping) else None
+        if shadow_raw is not None:
+            if (deployment is None or deployment.cost_model is not None
+                    or stream_raw is not None or deployment.policy.weight != 0
+                    or deployment.policy.fallback.value != "native"):
+                raise ValueError("Online shadow requires unchanged native fallback, weight zero, no estimator")
+            if not isinstance(shadow_raw, dict) or set(shadow_raw) != {"feed_path", "run_id"}:
+                raise ValueError("Exact online shadow config required")
+            expected = "/work/" + deployment.run_id.removesuffix("-p") + "/preparation-feed.jsonl"
+            if shadow_raw["feed_path"] != expected or shadow_raw["run_id"] != deployment.run_id:
+                raise ValueError("Online feed must belong to this exact study run")
+            from vllm.v1.kv_offload.tiering.online_shadow import LiveShadow
+            self._online_shadow = LiveShadow(expected, deployment.run_id, time.monotonic)
+
+        self._mixed_candidate = None
+        self._mixed_records = {}
+        self._routing_force_direct = extra.get("routing_force_direct", False) if isinstance(extra, Mapping) else False
+        if type(self._routing_force_direct) is not bool:
+            raise ValueError("routing_force_direct must be an explicit boolean control")
+        mixed_raw = extra.get("routing_mixed_candidate") if isinstance(extra, Mapping) else None
+        if self._routing_force_direct and (deployment is None or deployment.cost_model is not None
+                or deployment.policy.weight != 0 or deployment.policy.fallback.value != "direct"
+                or stream_raw is not None or shadow_raw is not None or mixed_raw is not None):
+            raise ValueError("external-read bypass requires the explicit fixed DIRECT control only")
+        if mixed_raw is not None:
+            if (deployment is None or deployment.cost_model is not None or stream_raw is not None
+                    or shadow_raw is not None
+                    or deployment.policy.fallback.value != "native"):
+                raise ValueError("Weighted integration requires native fallback and no other estimator")
+            required = {"feed_path", "run_id", "abstention_seconds", "assignment_seed", "assignment_mode", "epsilon", "max_requests", "init_mode"}
+            weighted = deployment.policy.weight > 0
+            if weighted:
+                required |= {"service_a", "service_b", "service_proxy_id"}
+            if not isinstance(mixed_raw, dict) or set(mixed_raw) != required or mixed_raw["abstention_seconds"] != 0:
+                raise ValueError("Exact filter-disabled weighted config required")
+            if weighted and (mixed_raw["service_proxy_id"] != "completed-prompt-work-linear-v1" or mixed_raw["service_b"] != 0):
+                raise ValueError("Unsupported explicit service proxy")
+            expected = "/work/" + deployment.run_id.removesuffix("-p") + "/preparation-feed.jsonl"
+            if mixed_raw["feed_path"] != expected or mixed_raw["run_id"] != deployment.run_id:
+                raise ValueError("Mixed feed must belong to this study run")
+            from vllm.v1.kv_offload.tiering.mixed_assigned_candidate import NativeAssignedCandidate
+            if self._routing_force_direct:
+                raise ValueError("fixed DIRECT control cannot enable adaptive routing")
+            self._mixed_candidate = NativeAssignedCandidate(expected, deployment.run_id, deployment.model_id, time.monotonic, abstention_seconds=0, weight=deployment.policy.weight, service_a=mixed_raw.get("service_a", 0), service_b=mixed_raw.get("service_b", 0), assignment_seed=mixed_raw["assignment_seed"], assignment_mode=mixed_raw["assignment_mode"], epsilon=mixed_raw["epsilon"], max_requests=mixed_raw["max_requests"], init_mode=mixed_raw["init_mode"])
+
+    def observe_prompt_dispatch(self, rows):
+        if not self._native_queue_observer:
+            return
+        for row in rows:
+            self._emit_routing_event("native_prompt_dispatch", row)
+
+    def observe_scheduler_queue(self, snapshot):
+        if not self._native_queue_observer:
+            return
+        # Snapshot already has native status; add connector metadata state only.
+        from copy import deepcopy
+        value = deepcopy(snapshot)
+        for row in value["requests"]:
+            state = self._req_status.get(row["request_id"])
+            row["connector_lookup_pending"] = (
+                state.deferred_lookup_start_time is not None
+                if state is not None else None)
+            row["routing_reason"] = state.routing_reason if state else None
+        import os
+        if os.environ.get("QBENCH_SHARED_IO_DIR"):
+            from vllm.v1.study_queue.classify import classify
+            value["classified_shadow"] = classify(value)
+        self._emit_routing_event("native_scheduler_queue", {
+            "request_id": value["target_id"], "snapshot": value})
+
+    def _estimate_stream(self, context):
+        from vllm.v1.kv_offload.tiering.routing_stream import snapshot, estimate
+        now = time.monotonic()
+        view = snapshot(self._req_status, self.manager, context.request_id)
+        view["captured_at"] = now
+        self._req_status[context.request_id].routing_stream_snapshot = view
+        return estimate(context, self._stream_calibration, view,
+                        self._routing_config.weight, now)
+
+    def set_routing_estimator(
+        self, estimator: Callable[[RoutingContext], RoutingEstimate | None]
+    ) -> None:
+        """Attach the local calibrated provider before any requests arrive."""
+        if self._routing_config is None or self._req_status or not callable(estimator):
+            raise ValueError("Attach estimator to configured routing before admission")
+        self._routing_estimator = estimator
+
+    def _emit_routing_event(self, event: str, payload: dict[str, Any]) -> None:
+        if event == "storage_load_completed" and payload.get("success") is True:
+            from vllm.v1.study_queue import lane_costs as _lane_costs
+            _lane_costs.note_read_end(
+                payload["request_id"], time.monotonic(), int(payload["logical_bytes"]))
+        shadow = getattr(self, "_online_shadow", None)
+        feed_status = None
+        if shadow is not None and event == "routing_decision":
+            consumed, feed_status = shadow.consume()
+            for receipt in consumed:
+                self._emit_routing_event("online_preparation_consumed", {"receipt": receipt})
+        record = {
+            **payload,
+            "schema": 2,
+            "event": event,
+            "run_id": self._routing_run_id,
+            "clock_domain": self._routing_clock_domain,
+            "sequence": self._routing_sequence,
+            "monotonic": time.monotonic(),
+        }
+        if shadow is not None and event in ("routing_decision", "scheduler_kv_ready"):
+            prediction = shadow.observe(record)
+            if prediction is not None:
+                record["online_shadow_prediction"] = prediction
+                record["online_feed_status"] = feed_status
+        mixed = getattr(self, "_mixed_candidate", None)
+        if mixed is not None and event in ("scheduler_kv_ready", "scheduler_kv_rejected") and record.get("request_id") in self._mixed_records:
+            mixed.bridge.ready(record)
+        sink = getattr(self, "_routing_capture_sink", None)
+        if sink is not None:
+            sink.write(record)
+        logger.info(
+            "adaptive_routing %s", json.dumps(record, allow_nan=False, sort_keys=True)
+        )
+        self._routing_sequence += 1
+
+    def finish_routing_capture(self) -> None:
+        """Seal a drained pilot capture; the caller must retain the full log."""
+        if (
+            self._routing_config is None
+            or self._req_status
+            or self._jobs
+            or self._routing_sealed
+        ):
+            raise ValueError("Routing capture must be configured, drained and unsealed")
+        if self.manager.has_pending_work():
+            raise ValueError("Routing capture has pending tier work")
+        self._emit_routing_event("capture_end", {})
+        self._routing_sealed = True
+
+    def observe_remote_kv_result(self, request: Request, *, failed: bool) -> None:
+        """Bind successful native KV acceptance, without changing its outcome."""
+        if self._routing_config is None:
+            return
+        state = self._req_status.get(request.request_id)
+        if state is None:
+            return
+        context, ack = state.routing_context, state.routing_ack
+        valid = (
+            self._supports_routing()
+            and not failed
+            and context is not None
+            and ack is not None
+            and not ack[2]
+            and ack[1] == context.attempt_id == state.routing_attempt
+            and self.manager.get_routing_attempt_id(state.req_context)
+            == context.attempt_id
+            and request.num_computed_tokens == context.candidate_tokens
+        )
+        self._emit_routing_event(
+            "scheduler_kv_ready" if valid else "scheduler_kv_rejected",
+            {
+                "request_id": request.request_id,
+                "attempt_id": state.routing_attempt,
+                "job_id": ack[0] if ack is not None else None,
+                "core_load_failed": failed,
+                "accepted_prefix_tokens": request.num_computed_tokens,
+                "expected_prefix_tokens": context.candidate_tokens if context else None,
+                "readiness_qualified": bool(valid),
+            },
+        )
+        state.routing_ack = None
+
+    def _record_routing(self, state: RequestOffloadState) -> None:
+        reason = state.routing_reason
+        marker = (state.routing_attempt, reason)
+        if reason is None or marker == state.routing_recorded:
+            return
+        estimate = asdict(state.routing_estimate) if state.routing_estimate else None
+        if estimate is not None:
+            estimate = {
+                key: str(value)
+                if isinstance(value, float) and not math.isfinite(value)
+                else value
+                for key, value in estimate.items()
+            }
+        record = {
+            "schema": 1,
+            "event": "routing_decision",
+            "run_id": self._routing_run_id,
+            "clock_domain": self._routing_clock_domain,
+            "monotonic": time.monotonic(),
+            "request_id": state.req.request_id,
+            "model_id": self._routing_model_id,
+            "observed_prompt_tokens": state.req.num_prompt_tokens,
+            "attempt_id": state.routing_attempt,
+            "reason": reason,
+            "selected_action": state.routing_action,
+            "effective_action": (
+                RoutingAction.DIRECT
+                if state.routing_abandoned or reason == "request_skips_prefix_read"
+                else RoutingAction.NATIVE
+                if state.routing_native
+                else state.routing_action
+            ),
+            "native_bypass": state.routing_native,
+            "recompute_bypass": state.routing_abandoned,
+            "context": asdict(state.routing_context) if state.routing_context else None,
+            "observed_local_tokens": state.num_locally_computed_tokens,
+            "policy": asdict(self._routing_config) if self._routing_config else None,
+            "estimate": estimate,
+            "stream_backlog": state.routing_stream_snapshot,
+            "discovery_s": (
+                time.monotonic() - state.routing_started
+                if state.routing_started is not None
+                else None
+            ),
+        }
+        if state.req.request_id in self._mixed_records:
+            record["mixed_routing"] = self._mixed_records[state.req.request_id]
+        self._emit_routing_event("routing_decision", record)
+        if os.environ.get("QBENCH_EMPIRICAL_LANES") == "1":
+            from vllm.v1.study_queue import lane_costs as _lane_costs
+            _lane_costs.note_decision(
+                state.req.request_id,
+                record["monotonic"],
+                state.req.num_prompt_tokens,
+                state.routing_context.local_tokens if state.routing_context else 0,
+                state.routing_context.candidate_tokens if state.routing_context else 0,
+                record["effective_action"] == RoutingAction.FETCH,
+            )
+        state.routing_recorded = marker
+
+    def configure_routing(
+        self,
+        config: FixedWeightConfig,
+        model_id: str,
+        estimator: Callable[[RoutingContext], RoutingEstimate | None],
+        *,
+        discovery_timeout_seconds: float,
+        capture_path: str | None = None,
+    ) -> None:
+        """Opt in before admission; estimator must be local and nonblocking.
+
+        No default calibration is supplied by this entry point.
+        Unsupported layouts retain the native lookup path.
+        """
+        if self._req_status or self._routing_config is not None:
+            raise ValueError("Configure routing before admitting requests")
+        if not model_id or not callable(estimator):
+            raise ValueError("A pinned model identity and estimator are required")
+        if (
+            not math.isfinite(discovery_timeout_seconds)
+            or discovery_timeout_seconds <= 0
+        ):
+            raise ValueError("Discovery timeout must be finite and positive")
+        if capture_path is not None:
+            from pathlib import Path
+
+            from vllm.v1.kv_offload.tiering.routing_capture import DurableCapture
+
+            self._routing_capture_sink = DurableCapture(Path(capture_path))
+        self._routing_config = config
+        self._routing_model_id = model_id
+        self._routing_estimator = estimator
+        self._routing_discovery_timeout = discovery_timeout_seconds
+        from vllm.v1.kv_offload.tiering.fs.manager import FileSystemTierManager
+
+        backends = []
+        if isinstance(self.manager, TieringOffloadingManager):
+            for tier in self.manager.secondary_tiers:
+                backend: dict[str, Any] = {
+                    "class": f"{type(tier).__module__}.{type(tier).__name__}"
+                }
+                if isinstance(tier, FileSystemTierManager):
+                    backend.update(tier.describe_io_backend())
+                backends.append(backend)
+        self._emit_routing_event(
+            "capture_start", {"model_id": model_id, "io_backends": backends}
+        )
+        if isinstance(self.manager, TieringOffloadingManager):
+            self.manager.set_job_observer(self._emit_routing_event)
+
+    def _supports_routing(self) -> bool:
+        manager = self.manager
+        groups = self.config.kv_group_configs
+        return (
+            self._routing_config is not None
+            and self._routing_topology_supported
+            and isinstance(manager, TieringOffloadingManager)
+            and len(groups) == 1
+            and type(groups[0].kv_cache_spec) is FullAttentionSpec
+            and not groups[0].is_eagle_group
+            and not self.config.supports_partial_tail
+            and len(manager.secondary_tiers) == 1
+            and manager.secondary_tiers[0].medium is Medium.STORAGE
+        )
+
+    def _routing_lookup(
+        self, state: RequestOffloadState, max_new: int | None
+    ) -> int | None:
+        if not self._supports_routing():
+            if self._routing_config is not None:
+                state.routing_reason = "unsupported_path"
+                state.routing_native = True
+            return self._lookup(state, max_new)
+        config = self._routing_config
+        manager = self.manager
+        assert config is not None and isinstance(manager, TieringOffloadingManager)
+        groups = self.config.kv_group_configs
+
+        attempt = manager.get_routing_attempt_id(state.req_context)
+        if state.routing_attempt != attempt:
+            state.routing_attempt = attempt
+            state.routing_context = None
+            state.routing_started = None
+            state.routing_abandoned = False
+            state.routing_action = None
+            state.routing_native = False
+            state.routing_reason = None
+            state.routing_estimate = None
+            state.routing_ack = None
+            self._emit_routing_event(
+                "request_lookup_started",
+                {
+                    "request_id": state.req.request_id,
+                    "attempt_id": attempt,
+                    "prompt_tokens": state.req.num_prompt_tokens,
+                    "local_tokens": state.num_locally_computed_tokens,
+                },
+            )
+        if state.routing_native:
+            return self._lookup(state, max_new)
+        if state.routing_abandoned:
+            return 0
+        u = state.num_locally_computed_tokens
+        n = state.req.num_prompt_tokens
+        # KV alone does not contain the logits needed for the first output.
+        # Keep a prompt token to compute; discovery uses complete chunks only.
+        limit = min(max(u, n - 1), u + max_new if max_new is not None else n)
+        if state.max_load_tokens is not None:
+            limit = min(limit, u + state.max_load_tokens)
+        if state.routing_context is not None:
+            if (
+                state.routing_context.local_tokens != u
+                or state.routing_context.prompt_tokens != n
+                or state.routing_limit != limit
+            ):
+                # Do not submit different, unpriced blocks or cancel shared jobs.
+                state.routing_abandoned = True
+                state.routing_reason = "geometry_changed_recompute"
+            if state.routing_abandoned:
+                return 0
+            if state.routing_action is RoutingAction.DIRECT:
+                return 0
+            if state.routing_action is RoutingAction.FETCH:
+                max_new = state.routing_context.candidate_tokens - u
+            return self._lookup(state, max_new)
+        if n < config.min_length:
+            state.max_offload_tokens = 0
+            k = u
+        else:
+            if state.req.num_tokens != n:
+                return self._lookup(state, max_new)
+            chunk = groups[0].tokens_per_chunk
+            end = limit // chunk
+            start = u // chunk
+            if (end - start) * chunk - u % chunk < chunk:
+                return 0
+            keys = state.group_states[0].offload_keys[start:end]
+            pending = False
+            hits = 0
+            now = time.monotonic()
+            if state.routing_started is None:
+                state.routing_started = now
+            for key in keys:
+                probe = manager.inspect_lookup(key, state.req_context)
+                if probe.result is LookupResult.MISS:
+                    break
+                if probe.tier_idx is None and probe.result in (
+                    LookupResult.HIT,
+                    LookupResult.HIT_PENDING,
+                ):
+                    # CPU-resident/mixed-tier prefixes are outside the SSD model.
+                    state.routing_native = True
+                    state.routing_reason = "primary_resident_native"
+                    return self._lookup(state, max_new)
+                if probe.result in (LookupResult.RETRY, LookupResult.HIT_PENDING):
+                    pending = True
+                else:
+                    hits += 1
+            if pending:
+                if now - state.routing_started > self._routing_discovery_timeout:
+                    state.routing_reason = "metadata_timeout"
+                    if config.fallback is RoutingAction.NATIVE:
+                        state.routing_native = True
+                        return self._lookup(state, max_new)
+                    state.routing_abandoned = True
+                    return 0
+                return None
+            k = max(u, (start + hits) * chunk)
+            if k - u < chunk:
+                k = u
+        context = RoutingContext(
+            state.req.request_id, attempt, self._routing_model_id, n, u, k
+        )
+        if self._mixed_candidate is not None:
+            self._emit_routing_event("routing_candidate_call", {
+                "request_id": context.request_id, "attempt_id": context.attempt_id})
+            result = self._mixed_candidate.route(context, config,
+                lambda c, e, k, t: manager.decide_request_route(
+                    state.req_context, c, e, k, now=t, supported_path=True))
+            from vllm.v1.kv_offload.tiering.routing_policy import RoutingDecision
+            decision = RoutingDecision(**result["decision"])
+            estimate = result["estimate"]
+            if estimate is not None:
+                estimate = RoutingEstimate(**{**estimate, "context": context})
+            state.routing_estimate = estimate
+            self._mixed_records[context.request_id] = result
+        else:
+            assert self._routing_estimator is not None
+            estimate = self._routing_estimator(context) if k > u else None
+            state.routing_estimate = estimate
+            decision = manager.decide_request_route(
+                state.req_context,
+                context,
+                estimate,
+                config,
+                now=time.monotonic(),
+                supported_path=True,
+            )
+        state.routing_context = context
+        state.routing_limit = limit
+        state.routing_action = decision.action
+        state.routing_reason = decision.reason
+        if decision.action is RoutingAction.DIRECT:
+            return 0
+        if decision.action is RoutingAction.FETCH:
+            max_new = k - u
+        return self._lookup(state, max_new)
 
     def _maybe_observe_lookup_async_delay(
         self, req_status: RequestOffloadState
@@ -1023,6 +1564,8 @@ class OffloadingConnectorScheduler:
 
     def on_new_request(self, request: Request) -> None:
         """Called when a new request is added to the scheduler."""
+        if self._routing_sealed:
+            raise ValueError("Routing capture is sealed; start a fresh pilot instance")
         req_context = _create_req_context(request)
         offloading_context = self.manager.on_new_request(req_context)
         req_status = RequestOffloadState(
@@ -1031,7 +1574,43 @@ class OffloadingConnectorScheduler:
             req_context=req_context,
             offloading_context=offloading_context,
         )
+        if (
+            self._supports_routing()
+            and self._routing_config is not None
+            and request.num_prompt_tokens < self._routing_config.min_length
+        ):
+            req_status.max_offload_tokens = 0
         self._req_status[request.request_id] = req_status
+        # TICKPORT1: eligible for the end-of-step lookup tick.
+        self._lookups_to_advance[request.request_id] = None
+
+    def _resolve_mixed_zero_lookup(self, state, num_hit_tokens):
+        # A chosen FETCH is an intent, not proof that native lookup can load it.
+        # Keep the native zero-hit/recompute result; retire the unfulfilled model
+        # observation without crediting a fictitious successful fetch or direct.
+        mixed = self._mixed_candidate
+        context = state.routing_context
+        if mixed is None or context is None or num_hit_tokens != 0:
+            return
+        key = (context.request_id, context.attempt_id)
+        observation = mixed.bridge.router.attempts[key]
+        if observation['path'] == 'native_direct_unmodelled':
+            return
+        if observation['path'] != 'fetch' or observation['ready'] or observation['completed']:
+            return
+        resolved_at = time.monotonic()
+        mixed.bridge.resolve_fetch_unavailable(*key, resolved_at)
+        state.routing_abandoned = True
+        self._emit_routing_event('native_fetch_unavailable', {
+            'request_id': context.request_id,
+            'attempt_id': context.attempt_id,
+            'resolved_at': resolved_at,
+            'selected_route': 'fetch',
+            'actual_route': 'direct',
+            'native_matched_tokens': 0,
+            'reason': 'native_lookup_returned_zero',
+            'model_admission': 'native_direct_unmodelled',
+        })
 
     def get_num_new_matched_tokens(
         self,
@@ -1064,6 +1643,29 @@ class OffloadingConnectorScheduler:
         for group_state in req_status.group_states:
             group_state.block_ids.clear()
 
+        # study v3 (P-leg flush barrier): the router's P_prefill leg sets
+        # kv_transfer_params.flush_kv_store; the core scheduler then holds
+        # the request's client-visible finish until its store jobs drain.
+        _params = getattr(request, "kv_transfer_params", None)
+        if isinstance(_params, dict) and _params.get("flush_kv_store"):
+            request.flush_kv_store_pending = True
+            logger.warning("FLUSHDBG flag set req=%s", request.request_id)
+
+        # study v3 (v3c2b lesson, leg 2): probe-scale thresholds trip BEFORE
+        # any lookup work. The router's redirect probe (TRIP_THRESHOLD=1e9)
+        # must not create lookup-verdict cache entries: AsyncLookupManager's
+        # verdict cache is write-once per key, so a MISS cached during the
+        # probe (before the prefill engine writes the blocks) would poison
+        # the real leg's fetch after the write lands — D would recompute
+        # what P already stored. Skipping the lookup entirely keeps the
+        # probe zero-touch and the real leg's verdicts fresh.
+        _threshold_early = _cache_hit_threshold(request)
+        if _threshold_early is not None and _threshold_early >= _PROBE_SENTINEL:
+            request.cache_threshold_shortfall = True
+            if self._routing_config is not None:
+                req_status.routing_reason = "cache_threshold_probe"
+            return 0, False
+
         if req_status.transfer_jobs:
             logger.debug(
                 "Delaying request %s since it still has in-flight transfers",
@@ -1075,11 +1677,11 @@ class OffloadingConnectorScheduler:
         req_status.num_locally_computed_tokens = num_computed_tokens
 
         num_hit_tokens: int | None
-        if request.skip_reading_prefix_cache:
+        if request.skip_reading_prefix_cache or self._routing_force_direct:
             num_hit_tokens = 0
         else:
             lookup_start = time.monotonic()
-            num_hit_tokens = self._lookup(req_status, max_num_new_tokens)
+            num_hit_tokens = self._routing_lookup(req_status, max_num_new_tokens)
             self._connector_stats.observe_histogram(
                 _ConnectorMetricName.LOOKUP_SYNC_DELAY,
                 time.monotonic() - lookup_start,
@@ -1089,9 +1691,191 @@ class OffloadingConnectorScheduler:
                     req_status.deferred_lookup_start_time = lookup_start
             else:
                 self._maybe_observe_lookup_async_delay(req_status)
+        # TICKPORT1: mark looked-up this step; keep queued for the
+        # end-of-step tick iff the lookup deferred.
+        self._looked_up_this_step.add(request.request_id)
+        if num_hit_tokens is None:
+            self._lookups_to_advance.setdefault(request.request_id)
+        else:
+            self._lookups_to_advance.pop(request.request_id, None)
+        self._resolve_mixed_zero_lookup(req_status, num_hit_tokens)
         req_status.update_num_hit_chunks(num_computed_tokens + (num_hit_tokens or 0))
+        if self._routing_config is not None:
+            if self._routing_force_direct:
+                req_status.routing_reason = "fixed_direct_no_external_read"
+            elif request.skip_reading_prefix_cache:
+                req_status.routing_reason = "request_skips_prefix_read"
+            self._record_routing(req_status)
+
+        # study v3 (P/D shared-storage handoff): the router's per-request
+        # minimum confirmed storage-hit size. A lookup that resolves below
+        # it flags the request; the core scheduler finishes it with
+        # finish_reason="cache_threshold" before any prefill compute, and
+        # the router redirects it to a prefill engine.
+        #
+        # v3c2 lesson (2026-11-24): under concurrent load the tiering
+        # manager's lookups DEFER at admission (async verdict pending) and
+        # the admitted request runs to completion without the gate ever
+        # seeing a final verdict — the probe never trips and D self-serves
+        # (P unused, anchor degenerates). Semantics now: a PENDING lookup
+        # is not a confirmed hit, so it trips too ("trip-on-defer").
+        # Probe legs (threshold=1e9) become true always-trips under load;
+        # small-threshold policies get the conservative redirect when
+        # unconfirmed. 0/None still disables the gate entirely.
+        threshold = _cache_hit_threshold(request)
+        if (
+            threshold is not None
+            and (
+                num_hit_tokens is None
+                or num_computed_tokens + num_hit_tokens < threshold
+            )
+        ):
+            request.cache_threshold_shortfall = True
+            if self._routing_config is not None:
+                req_status.routing_reason = "cache_threshold_shortfall"
+            return 0, False
 
         return num_hit_tokens, bool(num_hit_tokens)
+
+    def _advance_waiting_lookups(self) -> None:
+        """TICKPORT1 (upstream 81755dd7e6): run the lookups of waiting
+        requests the scheduler did not reach.
+
+        A deferred lookup advances only when the lookup machinery runs
+        again (an async probe's verdict starts a promotion on the next
+        call, a finished promotion becomes a HIT on the call after), and
+        the scheduler stops visiting waiting requests once the token
+        budget or the running batch is full. Running the lookups here
+        keeps them moving, so the request is ready to load when it is
+        next examined.
+
+        TICKPORT2 narrows the tick to discovery: it re-runs the
+        request's inspect_lookup probes only, so async metadata
+        queries keep progressing while the scheduler cannot visit
+        the request. It never latches a routing decision and never
+        starts a promotion (TICKPORT1's promoting lookup flooded the
+        read lanes with speculative jobs and collapsed the online
+        observed rate); admission re-runs the full lookup before
+        acting on it and owns request state (the deferral clock,
+        the routing geometry).
+        """
+        looked_up = self._looked_up_this_step
+        self._looked_up_this_step = set()
+        if not self._lookups_to_advance or self._routing_force_direct:
+            return
+        num_advanced = 0
+        for req_id in list(self._lookups_to_advance):
+            if num_advanced == _MAX_LOOKUP_ADVANCES_PER_STEP:
+                break
+            if req_id in looked_up:
+                continue
+            req_status = self._req_status.get(req_id)
+            if (
+                req_status is None
+                or req_status.finished_signaled
+                or req_status.transfer_jobs
+                or req_status.req.skip_reading_prefix_cache
+            ):
+                # Not waiting on a lookup admission would act on;
+                # admission re-adds it if it defers again.
+                del self._lookups_to_advance[req_id]
+                continue
+            num_advanced += 1
+            # Move to the back so the next step starts with the others.
+            del self._lookups_to_advance[req_id]
+            req_status.update_offload_keys()
+            if self._poll_waiting_discovery(req_status):
+                self._lookups_to_advance[req_id] = None
+
+    def _poll_waiting_discovery(self, req_status: RequestOffloadState) -> bool:
+        """TICKPORT2: advance async discovery probes for one waiting
+        request, without deciding or promoting.
+
+        Re-runs the routing discovery walk's inspect_lookup probes so
+        async metadata queries keep making progress while the scheduler
+        cannot visit the request (full compute batch / token budget).
+        inspect_lookup discovers a chunk without reserving space or
+        initiating a promotion. This method never latches a routing
+        decision and never starts a promotion: admission re-runs the
+        full lookup before acting on it and owns the deferral clock and
+        the routing geometry. Returns True while probes are still
+        pending (the request stays in the rotation).
+        """
+        if not self._supports_routing() or self._routing_config is None:
+            return False
+        state = req_status
+        if (
+            state.routing_native
+            or state.routing_abandoned
+            or state.routing_context is not None
+        ):
+            # Decided or bypassed: progress is admission's to drive.
+            return False
+        config = self._routing_config
+        manager = self.manager
+        groups = self.config.kv_group_configs
+        u = state.num_locally_computed_tokens
+        n = state.req.num_prompt_tokens
+        if n < config.min_length or state.req.num_tokens != n:
+            return False
+        chunk = groups[0].tokens_per_chunk
+        start = u // chunk
+        end = (n - 1) // chunk
+        if end <= start:
+            return False
+        keys = state.group_states[0].offload_keys[start:end]
+        pending = False
+        for key in keys:
+            probe = manager.inspect_lookup(key, state.req_context)
+            if probe.result is LookupResult.MISS:
+                break
+            if probe.tier_idx is None and probe.result in (
+                LookupResult.HIT,
+                LookupResult.HIT_PENDING,
+            ):
+                # CPU-resident prefix: admission takes the native bypass.
+                return False
+            if probe.result in (LookupResult.RETRY, LookupResult.HIT_PENDING):
+                pending = True
+        return pending
+
+    def advance_discovery(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        max_num_new_tokens: int | None = None,
+    ) -> bool:
+        """Discovery-priority tick: advance a WAITING request's routing
+        metadata walk without admission (QBENCH_DISCOVERY_PRIORITY=1).
+
+        The core scheduler calls this every step for requests it could not
+        examine (full compute batch), so the walk overlaps the admission
+        wait instead of starving behind it. Pure metadata work: no block
+        allocation, no admission, no KV transfer. Returns False without
+        side effects when the gate is off, routing is not configured, the
+        request is unknown, the walk already completed for this attempt
+        (decision made, native fallback, or abandoned), or transfers are
+        in flight. Otherwise advances via the normal
+        get_num_new_matched_tokens path (whose None return documents the
+        "scheduler should query again later" contract).
+        """
+        if os.environ.get("QBENCH_DISCOVERY_PRIORITY") != "1":
+            return False
+        if self._routing_config is None:
+            return False
+        state = self._req_status.get(request.request_id)
+        if state is None:
+            return False
+        if (state.routing_context is not None
+                or state.routing_native
+                or state.routing_abandoned):
+            return False
+        if state.transfer_jobs:
+            return False
+        self.get_num_new_matched_tokens(
+            request, num_computed_tokens, max_num_new_tokens
+        )
+        return True
 
     def update_state_after_alloc(
         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
@@ -1203,7 +1987,20 @@ class OffloadingConnectorScheduler:
             pending_count=self.config.num_workers,
             keys=set(keys_to_load),
             is_store=False,
+            routing_attempt_id=req_status.routing_attempt,
         )
+        if self._routing_config is not None:
+            self._emit_routing_event(
+                "gpu_load_prepared",
+                {
+                    "request_id": request.request_id,
+                    "attempt_id": req_status.routing_attempt,
+                    "job_id": load_job_id,
+                    "key_count": len(keys_to_load),
+                    "external_tokens": num_external_tokens,
+                    "expected_workers": self.config.num_workers,
+                },
+            )
 
         if self._chunks_being_loaded is not None:
             self._chunks_being_loaded.update(keys_to_load)
@@ -1778,6 +2575,9 @@ class OffloadingConnectorScheduler:
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
         self._update_req_states(scheduler_output)
+        # TICKPORT1: advance waiting lookups before on_schedule_end,
+        # which submits the promotions the tick's lookups start.
+        self._advance_waiting_lookups()
         schedule_end_context = ScheduleEndContext(
             new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],
             preempted_req_ids=scheduler_output.preempted_req_ids or (),
@@ -1814,6 +2614,12 @@ class OffloadingConnectorScheduler:
             store_jobs=partial_store_jobs | normal_store_jobs,
             jobs_to_flush=self._current_batch_jobs_to_flush,
         )
+        # study v3 (P-leg flush barrier): count in-flight store jobs per
+        # request (decremented in update_connector_output on completion).
+        for _job in meta.store_jobs.values():
+            self._pending_store_reqs[_job.req_id] = (
+                self._pending_store_reqs.get(_job.req_id, 0) + 1
+            )
 
         # All prepare_store calls for finished requests have been issued.
         # Signal on_request_finished and clean up state where possible.
@@ -1825,6 +2631,7 @@ class OffloadingConnectorScheduler:
             self.manager.on_request_finished(req_status.req_context)
             if not req_status.transfer_jobs:
                 del self._req_status[req_id]
+                self._lookups_to_advance.pop(req_id, None)  # TICKPORT1
         self._current_batch_load_jobs = {}
         self._current_batch_jobs_to_flush = set()
         self._current_batch_allocated_block_ids = set()
@@ -1838,6 +2645,15 @@ class OffloadingConnectorScheduler:
         """
         return bool(self._jobs) or self.manager.has_pending_work()
 
+    def has_pending_store_for_request(self, request_id: ReqId) -> bool:
+        """study v3 (P-leg flush barrier): whether this request still has
+        in-flight store jobs (its KV not yet durable in secondary storage).
+        Consulted by the core scheduler to hold the request's finish when
+        kv_transfer_params.flush_kv_store is set."""
+        _n = self._pending_store_reqs.get(request_id, 0)
+        logger.warning("FLUSHDBG pending query req=%s count=%d", request_id, _n)
+        return _n > 0
+
     def update_connector_output(self, connector_output: KVConnectorOutput):
         """Update KVConnector state from worker-side connectors output.
 
@@ -1846,6 +2662,14 @@ class OffloadingConnectorScheduler:
                 connectors output.
 
         """
+        if self._routing_config is not None and connector_output.invalid_block_ids:
+            # Conservative batch scope: do not certify a pending load if any
+            # worker reported invalid blocks before its final acknowledgement.
+            for job in self._jobs.values():
+                if not job.is_store:
+                    job.routing_observed_invalid_blocks.update(
+                        connector_output.invalid_block_ids
+                    )
         meta = connector_output.kv_connector_worker_meta
         if not isinstance(meta, OffloadingWorkerMetadata):
             assert meta is None
@@ -1898,8 +2722,32 @@ class OffloadingConnectorScheduler:
             req_status = self._req_status[job_status.req_id]
             if job_status.is_store:
                 self.manager.complete_store(job_status.keys, req_status.req_context)
+                _pending = self._pending_store_reqs.get(job_status.req_id)
+                if _pending is not None:
+                    if _pending <= 1:
+                        del self._pending_store_reqs[job_status.req_id]
+                    else:
+                        self._pending_store_reqs[job_status.req_id] = _pending - 1
             else:
                 self.manager.complete_load(job_status.keys, req_status.req_context)
+                if self._routing_config is not None:
+                    req_status.routing_ack = (
+                        job_id,
+                        job_status.routing_attempt_id,
+                        bool(job_status.routing_observed_invalid_blocks),
+                    )
+                    self._emit_routing_event(
+                        "gpu_load_acknowledged",
+                        {
+                            "request_id": job_status.req_id,
+                            "attempt_id": job_status.routing_attempt_id,
+                            "job_id": job_id,
+                            "invalid_block_ids": sorted(
+                                job_status.routing_observed_invalid_blocks
+                            ),
+                            "readiness_qualified": False,
+                        },
+                    )
                 if self._chunks_being_loaded:
                     self._chunks_being_loaded.difference_update(job_status.keys)
             if self._block_id_to_pending_jobs:
@@ -1917,6 +2765,7 @@ class OffloadingConnectorScheduler:
             req_status.transfer_jobs.remove(job_id)
             if req_status.finished_signaled and not req_status.transfer_jobs:
                 del self._req_status[job_status.req_id]
+                self._lookups_to_advance.pop(job_status.req_id, None)  # TICKPORT1
 
     def get_stats(self) -> OffloadingConnectorStats | None:
         stats: OffloadingConnectorStats | None = None
@@ -1948,6 +2797,19 @@ class OffloadingConnectorScheduler:
 
         """
         req_status = self._req_status.get(request.request_id)
+
+        # Bind native completions that never entered the adaptive candidate.
+        # They remain visible but never train an invented DIRECT/FETCH path.
+        if self._mixed_candidate is not None and request.request_id not in self._mixed_candidate.bridge.identities:
+            bypass_reason = (req_status.routing_reason or "no_candidate_recorded") if req_status is not None else "offloading_not_started"
+            bypass_at = time.monotonic()
+            self._mixed_candidate.bridge.register_native_bypass(request.request_id, bypass_reason, bypass_at)
+            self._emit_routing_event("mixed_native_bypass_completed", {
+                "request_id": request.request_id,
+                "reason": bypass_reason,
+                "native_finished_at": bypass_at,
+                "model_admission": "native_bypass_unmodelled",
+            })
 
         if req_status is None:
             # Untracked request (offloading never started): no in-flight jobs,
@@ -2003,6 +2865,7 @@ class OffloadingConnectorScheduler:
                 if not status.finished_signaled:
                     self.manager.on_request_finished(status.req_context)
                 del self._req_status[req_id]
+                self._lookups_to_advance.pop(req_id, None)  # TICKPORT1
 
         # Reset offloading manager cache
         self.manager.reset_cache()
@@ -2029,4 +2892,44 @@ class OffloadingConnectorScheduler:
             self._chunks_being_loaded.clear()
 
     def shutdown(self) -> None:
-        self.manager.shutdown()
+        try:
+            self.manager.shutdown()
+            if (
+                getattr(self, "_routing_capture_sink", None) is not None
+                and not self._routing_sealed
+                and not self._req_status
+                and not self._jobs
+                and not self.manager.has_pending_work()
+            ):
+                self.finish_routing_capture()
+        finally:
+            sink = getattr(self, "_routing_capture_sink", None)
+            if sink is not None:
+                sink.close()
+
+# study v3: thresholds at or above this value are PROBES (the router's
+# redirect signal, TRIP_THRESHOLD=1e9). A probe trips immediately, before
+# any lookup work — see the v3c2b note in get_num_new_matched_tokens.
+_PROBE_SENTINEL = 1_000_000_000
+
+
+def _cache_hit_threshold(request: Request) -> int | None:
+    """study v3: per-request minimum prefix-hit size, in tokens.
+
+    Carried in ``kv_transfer_params.cache_hit_threshold`` (set by the
+    router / shared-storage sidecar; mirrors llm-d's
+    FieldCacheHitThreshold protocol). ``None`` or ``<= 0`` disables the
+    gate — the re-decode leg of the handoff sends threshold 0. Values
+    ``>= _PROBE_SENTINEL`` are probes: always-trip, lookup-free.
+    """
+    params = getattr(request, "kv_transfer_params", None)
+    if not isinstance(params, dict):
+        return None
+    threshold = params.get("cache_hit_threshold")
+    if isinstance(threshold, bool) or not isinstance(threshold, int):
+        return None
+    return threshold if threshold > 0 else None
+
+
+from vllm.v1.study_queue.trace import install_connector as _q_install_connector
+_q_install_connector(OffloadingConnectorScheduler)

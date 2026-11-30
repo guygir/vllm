@@ -150,6 +150,14 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         assert self.connector_scheduler is not None
         self.connector_scheduler.on_new_request(request)
 
+    def has_pending_store_for_request(self, request_id: str) -> bool:
+        """study v3 (P-leg flush barrier): facade delegation — the core
+        scheduler holds this (OffloadingConnector) object, not the
+        scheduler-side component where the store-job counter lives."""
+        if self.connector_scheduler is None:
+            return False
+        return self.connector_scheduler.has_pending_store_for_request(request_id)
+
     def get_num_new_matched_tokens(
         self, request: "Request", num_computed_tokens: int
     ) -> tuple[int | None, bool]:
@@ -200,6 +208,19 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     def update_connector_output(self, connector_output: KVConnectorOutput):
         assert self.connector_scheduler is not None
         self.connector_scheduler.update_connector_output(connector_output)
+
+    def wants_scheduler_queue_snapshot(self) -> bool:
+        return (self.connector_scheduler is not None
+                and self.connector_scheduler._native_queue_observer)
+
+    def observe_prompt_dispatch(self, rows):
+        self.scheduler.observe_prompt_dispatch(rows)
+
+    def observe_scheduler_queue(self, snapshot: dict) -> None:
+        self.scheduler.observe_scheduler_queue(snapshot)
+
+    def observe_remote_kv_result(self, request: "Request", *, failed: bool) -> None:
+        self.scheduler.observe_remote_kv_result(request, failed=failed)
 
     def request_finished(
         self,

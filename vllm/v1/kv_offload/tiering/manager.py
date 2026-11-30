@@ -20,7 +20,7 @@ Key Design Principles:
 """
 
 import time
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
@@ -54,6 +54,14 @@ from vllm.v1.kv_offload.tiering.base import (
     TransferJob,
 )
 from vllm.v1.kv_offload.tiering.metrics import TieringMetricsTracker
+from vllm.v1.kv_offload.tiering.routing_policy import (
+    FixedWeightConfig,
+    RoutingAction,
+    RoutingContext,
+    RoutingDecision,
+    RoutingEstimate,
+    decide_route,
+)
 
 logger = init_logger(__name__)
 
@@ -74,11 +82,35 @@ class RequestState:
     is_finished: bool = False
     request_level_tiers: set[int] | None = None
     pending_cascade_keys: list[OffloadKey] = field(default_factory=list)
+    routing_attempt_id: int = 0
+    routing_context: RoutingContext | None = None
+    routing_config: FixedWeightConfig | None = None
+    routing_supported: bool | None = None
+    routing_decision: RoutingDecision | None = None
+
+    def invalidate_routing(self) -> None:
+        self.routing_attempt_id += 1
+        self.routing_context = None
+        self.routing_config = None
+        self.routing_supported = None
+        self.routing_decision = None
 
 
 class JobMetadata(NamedTuple):
     transfer_job: TransferJob
     tier_idx: int
+    routing_attempt_id: int = -1
+
+
+class LookupProbe(NamedTuple):
+    """Metadata observation, not permission to load KV into the GPU.
+
+    A secondary HIT is existence evidence only; it may become stale. A None
+    tier_idx denotes the primary tier or no matching secondary tier.
+    """
+
+    result: LookupResult
+    tier_idx: int | None = None
 
 
 class CPUPrimaryTierOffloadingManager(CPUOffloadingManager):
@@ -203,6 +235,7 @@ class TieringOffloadingManager(OffloadingManager):
         self.primary_tier: CPUPrimaryTierOffloadingManager = primary_tier
         self.secondary_tiers = secondary_tiers or []
 
+        self._job_observer: Callable[[str, dict], None] | None = None
         self._job_id_counter: int = 0
         # Job tracking: maps job_id to metadata for all in-flight transfers.
         # TransferJob.is_promotion distinguishes direction:
@@ -226,6 +259,11 @@ class TieringOffloadingManager(OffloadingManager):
         # Gate for once-per-step execution of _maybe_process_finished_jobs().
         # Reset at the end of each step in on_schedule_end().
         self._processed_jobs_this_step: bool = False
+
+        # Keys that were promoted from secondary tiers and are now ready in
+        # primary. Used to distinguish post-promotion hits (expected) from
+        # cached hits (unexpected when TIERING_ALWAYS_FROM_STORAGE is set).
+        self._promoted_keys: set[OffloadKey] = set()
 
         # Per-request state for prepared GPU->primary stores and finalization.
         # Secondary tiers are finalized only after pending primary stores reach
@@ -252,10 +290,49 @@ class TieringOffloadingManager(OffloadingManager):
         self._job_id_counter += 1
         return job_id
 
+    def set_job_observer(self, observer: Callable[[str, dict], None]) -> None:
+        """Attach an opt-in scheduler-clock observer before any admissions."""
+        if self._req_state or self._jobs or self._job_observer is not None:
+            raise ValueError("Attach job observer before admissions, once")
+        if not callable(observer):
+            raise ValueError("Job observer must be callable")
+        self._job_observer = observer
+
+    def _observe_promotion(
+        self, event: str, metadata: JobMetadata, result: JobResult | None = None
+    ) -> None:
+        job = metadata.transfer_job
+        if self._job_observer is None or not job.is_promotion:
+            return
+        payload = {
+            "request_id": job.req_context.req_id,
+            "attempt_id": metadata.routing_attempt_id,
+            "job_id": job.job_id,
+            "tier_idx": metadata.tier_idx,
+            "keys": [key.hex() for key in job.keys],
+            "logical_bytes": len(job.keys)
+            * self.primary_tier.get_kv_memoryview().strides[0],
+        }
+        if result is not None:
+            payload.update(
+                success=result.success,
+                successful_keys=[
+                    key.hex()
+                    for key in (
+                        job.keys if result.success else result.successful_keys or ()
+                    )
+                ],
+                readiness_qualified=False,
+            )
+        self._job_observer(event, payload)
+
     def _register_job(self, transfer_job: TransferJob, tier_idx: int) -> None:
-        job_metadata = JobMetadata(transfer_job, tier_idx)
+        state = self._req_state.get(transfer_job.req_context.req_id)
+        attempt = state.routing_attempt_id if state is not None else -1
+        job_metadata = JobMetadata(transfer_job, tier_idx, attempt)
         self._jobs[transfer_job.job_id] = job_metadata
         self._metrics.on_job_registered(job_metadata)
+        self._observe_promotion("storage_load_registered", job_metadata)
 
     def _pop_job(self, job_id: JobId) -> JobMetadata | None:
         return self._jobs.pop(job_id, None)
@@ -335,6 +412,13 @@ class TieringOffloadingManager(OffloadingManager):
                     # secondary→primary transfer (promotion) completed.
                     # Make chunks available in primary tier.
                     self._complete_promotion(job_metadata, completed_job)
+                    if completed_job.success:
+                        # fix_manager correction: JobMetadata is a NamedTuple
+                        # without .keys; read them off the wrapped transfer job.
+                        self._promoted_keys.update(job_metadata.transfer_job.keys)
+                    self._observe_promotion(
+                        "storage_load_completed", job_metadata, completed_job
+                    )
                 else:
                     # primary→secondary transfer completed.
                     # Decrement ref_cnt on primary chunks.
@@ -379,6 +463,71 @@ class TieringOffloadingManager(OffloadingManager):
                 detector.stats,
             )
 
+    def get_routing_attempt_id(self, req_context: ReqContext) -> int:
+        return self._req_state[req_context.req_id].routing_attempt_id
+
+    def decide_request_route(
+        self,
+        req_context: ReqContext,
+        context: RoutingContext,
+        estimate: RoutingEstimate | None,
+        config: FixedWeightConfig,
+        *,
+        now: float,
+        supported_path: bool,
+    ) -> RoutingDecision:
+        """Latch a decision without reserving slots or submitting payload I/O.
+
+        Call after candidate discovery. Repeated polls return the same decision;
+        changed geometry or configuration requires a new admission attempt.
+        Native lookup remains responsible for committing and verifying readiness.
+        """
+        state = self._req_state[req_context.req_id]
+        if (
+            state.is_finished
+            or context.request_id != req_context.req_id
+            or context.attempt_id != state.routing_attempt_id
+        ):
+            raise ValueError("Routing context does not identify an active attempt")
+        if state.routing_decision is not None:
+            if (
+                context != state.routing_context
+                or config != state.routing_config
+                or supported_path != state.routing_supported
+            ):
+                raise ValueError("Routing inputs changed within a latched attempt")
+            return state.routing_decision
+        decision = decide_route(
+            context, estimate, config, now=now, supported_path=supported_path
+        )
+        state.routing_context = context
+        state.routing_config = config
+        state.routing_supported = supported_path
+        state.routing_decision = decision
+        return decision
+
+    def inspect_lookup(self, key: OffloadKey, req_context: ReqContext) -> LookupProbe:
+        """Discover a chunk without reserving space or initiating promotion.
+
+        Existing completion polling and metadata queries may progress. The caller
+        must keep the observation private until a separate decision and native
+        ready-prefix lookup. Native on_schedule_end flushes asynchronous probes.
+        """
+        self._maybe_process_finished_jobs()
+        primary_hit = self.primary_tier.lookup(key, req_context)
+        if primary_hit in (LookupResult.HIT, LookupResult.HIT_PENDING):
+            return LookupProbe(primary_hit)
+
+        pending = False
+        for i, tier in enumerate(self.secondary_tiers):
+            if not req_context.load_tier_filter.allows(tier.medium, tier.locality):
+                continue
+            result = tier.lookup(key, req_context)
+            if result is LookupResult.HIT:
+                return LookupProbe(result, i)
+            pending |= result in (LookupResult.RETRY, LookupResult.HIT_PENDING)
+        return LookupProbe(LookupResult.RETRY if pending else LookupResult.MISS)
+
     @override
     def lookup(
         self,
@@ -415,6 +564,14 @@ class TieringOffloadingManager(OffloadingManager):
         # in time for a promotion this lookup may initiate.
         self._maybe_process_finished_jobs()
 
+        state = self._req_state.get(req_context.req_id)
+        if (
+            state is not None
+            and state.routing_decision is not None
+            and state.routing_decision.action is RoutingAction.DIRECT
+        ):
+            return LookupResult.MISS
+
         start_time = time.monotonic()
         primary_hit = self.primary_tier.lookup(key, req_context)
         lookup_duration = time.monotonic() - start_time
@@ -426,6 +583,12 @@ class TieringOffloadingManager(OffloadingManager):
             lookup_duration,
         )
         if primary_hit is LookupResult.HIT:
+            if key in self._promoted_keys:
+                self._promoted_keys.discard(key)
+            else:
+                logger.warning(
+                    "!!! TRUE CPU CACHE HIT (no promotion) key=%s !!!", key
+                )
             return LookupResult.HIT
         if primary_hit is LookupResult.HIT_PENDING:
             return LookupResult.HIT_PENDING
@@ -497,6 +660,16 @@ class TieringOffloadingManager(OffloadingManager):
             # Primary tier is full; caller should treat the chunk as unavailable
             # rather than retrying indefinitely.
             self._metrics.on_promotion_allocation_failure()
+            primary = self.primary_tier
+            logger.warning(
+                "CPU staging promotion allocation failed: request=%s "
+                "capacity_chunks=%d free_chunks=%d evictable_chunks=%d "
+                "write_pending_chunks=%d",
+                req_context.req_id, primary._num_chunks,
+                primary._get_num_free_chunks(),
+                primary._num_evictable_cache_chunks,
+                primary._num_write_pending_chunks,
+            )
             return False
 
         store_spec = primary_write_result.store_spec
@@ -858,6 +1031,11 @@ class TieringOffloadingManager(OffloadingManager):
         Called once per scheduler step from
         OffloadingConnectorScheduler.build_connector_meta().
         """
+        for req_id in context.preempted_req_ids:
+            state = self._req_state.get(req_id)
+            if state is not None:
+                state.invalidate_routing()
+
         # Catch-all poll: guarantees jobs are processed even on steps where
         # lookup()/prepare_store() were never called (e.g. no requests
         # scheduled but a tier still has_pending_work()).
@@ -930,10 +1108,12 @@ class TieringOffloadingManager(OffloadingManager):
         # reset below invalidates; their submit_load() has not yet been
         # called so no tier I/O is touching that memory.
         self._pending_load_submissions.clear()
+        self._promoted_keys.clear()
         self._metrics.assert_idle()
 
         finished_req_ids = []
         for req_id, state in self._req_state.items():
+            state.invalidate_routing()
             state.pending_primary_stores = 0
             state.pending_cascade_keys.clear()
             if not state.is_finished:
