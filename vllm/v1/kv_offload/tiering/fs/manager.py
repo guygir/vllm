@@ -17,7 +17,8 @@ File naming:  <base_path>_r<rank>/<hhh>/<hh>_g<group_idx>/<hash_hex>.bin
 import functools
 import json
 import os
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from queue import SimpleQueue
 from typing import TYPE_CHECKING, ClassVar
 
 try:
@@ -55,7 +56,7 @@ from vllm.v1.kv_offload.tiering.fs.io import (
     batch_store_block,
     probe_o_direct,
 )
-from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool
+from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool, Task
 
 if TYPE_CHECKING:
     from vllm.v1.kv_offload.base import OffloadingSpec
@@ -158,13 +159,12 @@ class FileSystemTierManager(SecondaryTierManager):
         self._load_job_keys: dict[JobId, list[OffloadKey]] = {}
         # Block count per in-flight job, used to report transfer_bytes.
         self._job_block_counts: dict[JobId, int] = {}
-        # Per load job: how many blocks loaded before a failure (partial keep).
+        # Per load job: Set of keys that failed the load.
         # Written by the pool worker inside the load task before it raises (so
-        # before task_done publishes the job); read on the scheduler thread in
-        # get_finished_jobs only for job ids the finished queue returned. Under
-        # the GIL that read cannot observe the finished job without the prior
-        # write, so no extra lock is needed (get_finished is itself lock-free).
-        self._load_progress: dict[JobId, int] = {}
+        # before task_done publishes the job); Need a thread-safe SimpleQueue
+        # as multiple threads can finish parts of a job simultaneously.
+        # (v7.40: upstream PR 58404)
+        self._load_job_failed_keys: dict[JobId, SimpleQueue] = {}
 
         # Extract block size from primary view
         assert primary_kv_view.strides is not None, (
@@ -204,6 +204,8 @@ class FileSystemTierManager(SecondaryTierManager):
         self._pool = DualQueueThreadPool(
             n_read_threads,
             n_write_threads,
+            block_size=self._block_size,
+            locality=self.locality if self.locality is not None else Locality.REMOTE,
             thread_name_prefix="vllm_kv_py_fs",
         )
         self._read_threads = n_read_threads
@@ -220,6 +222,8 @@ class FileSystemTierManager(SecondaryTierManager):
             "block_size_bytes": self._block_size,
             "read_priority_threads": self._read_threads,
             "write_priority_threads": self._write_threads,
+            "fs_batching": self._pool.study_batching,
+            "fs_job_order": self._pool.study_job_order,
         }
 
     @override
@@ -233,25 +237,47 @@ class FileSystemTierManager(SecondaryTierManager):
             return LookupResult.RETRY
         return LookupResult.HIT if result else LookupResult.MISS
 
+    def _tasks_from_jobmetadata(self, job_metadata: TransferJob) -> Iterable[Task]:
+        for key, bid in zip(job_metadata.keys, job_metadata.chunk_ids):
+            yield Task(
+                key=key,
+                path=self.file_mapper.get_file_name(key),
+                offset=int(bid) * self._block_size,
+            )
+
     @override
     def submit_store(self, job_metadata: TransferJob) -> None:
         keys = list(job_metadata.keys)
+        job_id = job_metadata.job_id
         if self.events is not None:
-            self._store_job_keys[job_metadata.job_id] = keys
+            self._store_job_keys[job_id] = keys
         from vllm.v1.study_queue.physical_fs import observed_batch_write
         from vllm.v1.study_queue.trace import emit
-        emit("physical_fs_write_queued", job_id=job_metadata.job_id, blocks=len(keys), logical_bytes=len(keys)*self._block_size)
-        task = functools.partial(
-            observed_batch_write, batch_store_block,
-            [self.file_mapper.get_file_name(key) for key in keys],
-            self._primary_kv_view,
-            [int(cid) * self._block_size for cid in job_metadata.chunk_ids],
-            self._block_size,
-            self._use_o_direct,
-            job_id=job_metadata.job_id,
+        emit("physical_fs_write_queued", job_id=job_id, blocks=len(keys), logical_bytes=len(keys)*self._block_size)
+        job_blocks = len(keys)
+
+        def make_batch_fn(batch: list[Task]) -> Callable[[], None]:
+            # v7.40: one callable per batch (upstream PR 58404); the study observer
+            # aggregates the batches of a job into one write job (job_blocks).
+            return functools.partial(
+                observed_batch_write,
+                batch_store_block,
+                [t.path for t in batch],
+                self._primary_kv_view,
+                [t.offset for t in batch],
+                self._block_size,
+                self._use_o_direct,
+                job_id=job_id,
+                job_blocks=job_blocks,
+            )
+
+        self._job_block_counts[job_id] = len(keys)
+        self._pool.enqueue_store(
+            job_id,
+            len(keys),
+            self._tasks_from_jobmetadata(job_metadata),
+            make_batch_fn=make_batch_fn,
         )
-        self._job_block_counts[job_metadata.job_id] = len(keys)
-        self._pool.enqueue_store(job_metadata.job_id, 1, [task])
 
     @override
     def submit_load(self, job_metadata: TransferJob) -> None:
@@ -260,45 +286,57 @@ class FileSystemTierManager(SecondaryTierManager):
         # keys as a miss (see get_finished_jobs).
         keys = list(job_metadata.keys)
         self._load_job_keys[job_id] = keys
+        self._load_job_failed_keys[job_id] = SimpleQueue()
         self._job_block_counts[job_id] = len(keys)
-        paths = [self.file_mapper.get_file_name(key) for key in keys]
-        offsets = [int(cid) * self._block_size for cid in job_metadata.chunk_ids]
+        request_id = job_metadata.req_context.req_id
+        job_blocks = len(keys)
 
         from vllm.v1.study_queue.trace import phase
         from vllm.v1.study_queue.trace import emit
-        emit("physical_fs_read_queued", request_id=job_metadata.req_context.req_id, job_id=job_id, blocks=len(keys), logical_bytes=len(keys)*self._block_size)
-        phase(job_metadata.req_context.req_id, "fs_queued", job_id=job_id)
+        emit("physical_fs_read_queued", request_id=request_id, job_id=job_id, blocks=len(keys), logical_bytes=len(keys)*self._block_size)
+        phase(request_id, "fs_queued", job_id=job_id)
 
-        def load_task() -> None:
-            try:
-                from vllm.v1.study_queue.physical_fs import observed_batch_read
-                observed_batch_read(
-                    batch_load_block, paths,
-                    self._primary_kv_view,
-                    offsets,
-                    self._block_size,
-                    self._use_o_direct,
-                    request_id=job_metadata.req_context.req_id, job_id=job_id,
-                )
-            except OSError as exc:
-                # Runs on the pool worker thread. Record how many blocks loaded
-                # before the failure so get_finished_jobs can keep them; this
-                # write precedes task_done, so the scheduler reads it safely
-                # under the GIL once the finished queue hands back this job.
-                num_succeeded = getattr(exc, "num_succeeded", 0)
-                self._load_progress[job_id] = num_succeeded
-                # Surfaces errno (e.g. EMFILE "Too many open files") for both
-                # the C and Python load paths.
-                logger.debug(
-                    "Load of %d blocks for job %s failed at block %d: %s",
-                    len(paths),
-                    job_id,
-                    num_succeeded,
-                    exc,
-                )
-                raise
+        def make_batch_fn(batch: list[Task]) -> Callable[[], None]:
+            def load_task() -> None:
+                try:
+                    from vllm.v1.study_queue.physical_fs import observed_batch_read
+                    observed_batch_read(
+                        batch_load_block,
+                        [t.path for t in batch],
+                        self._primary_kv_view,
+                        [t.offset for t in batch],
+                        self._block_size,
+                        self._use_o_direct,
+                        request_id=request_id, job_id=job_id,
+                        job_blocks=job_blocks,
+                    )
+                except Exception as exc:
+                    # Runs on a pool worker thread. Record this batch's failed keys
+                    # (the ones from the failing block on) before task_done publishes
+                    # the job; other batches of the job may still be running.
+                    num_succeeded = getattr(exc, "num_succeeded", 0) or 0
+                    failed_q = self._load_job_failed_keys[job_id]
+                    for t in batch[num_succeeded:]:
+                        failed_q.put(t.key)
+                    # Surfaces errno (e.g. EMFILE "Too many open files") for both
+                    # the C and Python load paths.
+                    logger.debug(
+                        "Load of %d blocks for job %s failed at block %d: %s",
+                        len(batch),
+                        job_id,
+                        num_succeeded,
+                        exc,
+                    )
+                    raise
 
-        self._pool.enqueue_load(job_id, 1, [load_task])
+            return load_task
+
+        self._pool.enqueue_load(
+            job_id,
+            len(keys),
+            self._tasks_from_jobmetadata(job_metadata),
+            make_batch_fn=make_batch_fn,
+        )
 
     @override
     def get_finished_jobs(self) -> Iterable[JobResult]:
@@ -320,14 +358,18 @@ class FileSystemTierManager(SecondaryTierManager):
                         )
                     )
             load_keys = self._load_job_keys.pop(job_id, None)
-            num_succeeded = self._load_progress.pop(job_id, 0)
+            failed_q = self._load_job_failed_keys.pop(job_id, None)
             if load_keys is not None and not success:
-                # A batched load stops at the first bad block and reports how
-                # many loaded before it. Those earlier blocks are kept in the
-                # primary tier (reported via successful_keys); only this block
-                # and the ones after it are marked a miss and recomputed.
-                successful = load_keys[:num_succeeded]
-                failed = load_keys[num_succeeded:]
+                # v7.40 (PR 58404): a job runs as several batches; each failing
+                # batch reported its keys from the failing block on. The other
+                # keys are kept in the primary tier (successful_keys, in the
+                # job's key order); the failed ones are marked a miss.
+                failed: list[OffloadKey] = []
+                if failed_q is not None:
+                    while not failed_q.empty():
+                        failed.append(failed_q.get_nowait())
+                failed_set = set(failed)
+                successful = [k for k in load_keys if k not in failed_set]
                 self._lookup_manager.mark_miss(failed)
                 results.append(
                     JobResult(

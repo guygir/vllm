@@ -19,6 +19,7 @@ Key Design Principles:
    protecting chunks from eviction until complete_read() is called
 """
 
+import os
 import time
 from collections.abc import Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, field
@@ -64,6 +65,24 @@ from vllm.v1.kv_offload.tiering.routing_policy import (
 )
 
 logger = init_logger(__name__)
+
+# study step 6 v3: mirror of the retention-mask flag in cpu/manager.py.
+# Under the mask the primary (CPU) tier is write-through staging only.
+_ALWAYS_FROM_STORAGE = os.environ.get("TIERING_ALWAYS_FROM_STORAGE", "").lower() in (
+    "1",
+    "true",
+    "yes",
+)
+# study step 6 v7.19: log a lookup key unresolved for longer than this
+_STUDY_STUCK_S = float(os.environ.get("QBENCH_STUCK_LOOKUP_S", "60"))
+# take a ready, unread staging chunk from a live owner that is not waiting on
+# storage after this many seconds (deadlock breaker)
+_STUDY_STEAL_S = float(os.environ.get("QBENCH_FOREIGN_STEAL_S", "5"))
+# study step 6 v7.21: a successful store corrects a cached "not there" verdict
+_STUDY_STORE_CONFIRMS = os.environ.get("QBENCH_STORE_CONFIRMS_LOOKUP", "1").lower() not in ("0", "false", "no")
+# study step 6 v7.22: requests waiting for a chunk while it is read from storage share that read
+_STUDY_SHARE = os.environ.get("QBENCH_SHARE_PROMOTION", "1").lower() not in ("0", "false", "no")
+_STUDY_HOLD_MAX_S = float(os.environ.get("QBENCH_SHARE_HOLD_MAX_S", "60"))
 
 
 @dataclass
@@ -264,6 +283,28 @@ class TieringOffloadingManager(OffloadingManager):
         # primary. Used to distinguish post-promotion hits (expected) from
         # cached hits (unexpected when TIERING_ALWAYS_FROM_STORAGE is set).
         self._promoted_keys: set[OffloadKey] = set()
+        # study step 6 v7.10: promoted chunk -> requesting request, and back.
+        self._promoted_owner: dict[OffloadKey, str] = {}
+        self._promoted_by_req: dict[str, set[OffloadKey]] = {}
+        # study step 6 v7.19: key -> [kind, first_seen, last_logged]
+        self._study_stuck: dict[OffloadKey, list] = {}
+        self._study_orphans_dropped: int = 0
+        self._study_taken_from_owner: int = 0
+        # study step 6 v7.21
+        self._study_verdicts_fixed: int = 0
+        self._study_verdicts_reprobed: int = 0
+        # study step 6 v7.22 (see codepl_v722_patch.py)
+        # key -> requests that asked for it while its storage read is in flight
+        self._study_promo_waiters: dict[OffloadKey, set[str]] = {}
+        self._study_req_waiting: dict[str, set[OffloadKey]] = {}
+        # key -> [members still to load it, time the hold started, a ReqContext for the release]
+        self._study_group: dict[OffloadKey, list] = {}
+        self._study_req_groups: dict[str, set[OffloadKey]] = {}
+        self._study_share_jobs: int = 0
+        self._study_share_chunks: int = 0
+        self._study_share_extra_loads: int = 0
+        self._study_holds_released: int = 0
+        self._study_holds_expired: int = 0
 
         # Per-request state for prepared GPU->primary stores and finalization.
         # Secondary tiers are finalized only after pending primary stores reach
@@ -412,10 +453,23 @@ class TieringOffloadingManager(OffloadingManager):
                     # secondary→primary transfer (promotion) completed.
                     # Make chunks available in primary tier.
                     self._complete_promotion(job_metadata, completed_job)
+                    # study step 6 v7.22: form the groups (or just clear the waiters)
+                    self._study_promotion_done(transfer_job, bool(completed_job.success))
                     if completed_job.success:
                         # fix_manager correction: JobMetadata is a NamedTuple
                         # without .keys; read them off the wrapped transfer job.
                         self._promoted_keys.update(job_metadata.transfer_job.keys)
+                        _owner = job_metadata.transfer_job.req_context.req_id
+                        # study step 6 v7.22: if the reader ended while its read was in
+                        # flight, record no owner (its on_request_finished already ran and
+                        # could never clear it; others would wait on a dead owner until
+                        # the 5 s breaker). Ownerless chunks go to the first taker or are
+                        # removed as orphans.
+                        if self._study_alive(_owner):
+                            _owned = self._promoted_by_req.setdefault(_owner, set())
+                            for _k in job_metadata.transfer_job.keys:
+                                self._promoted_owner[_k] = _owner
+                                _owned.add(_k)
                     self._observe_promotion(
                         "storage_load_completed", job_metadata, completed_job
                     )
@@ -427,6 +481,8 @@ class TieringOffloadingManager(OffloadingManager):
                     )
                     if completed_job.success:
                         self._update_backpressure(tier, job_metadata, completed_job)
+                        # study step 6 v7.21: the files exist now
+                        self._study_confirm_stored(tier, transfer_job)
 
     def _should_store_to_tier(
         self, tier: SecondaryTierManager, num_blocks: int
@@ -582,15 +638,69 @@ class TieringOffloadingManager(OffloadingManager):
             primary_hit,
             lookup_duration,
         )
+        if primary_hit is LookupResult.HIT and key in self._study_group:
+            # study step 6 v7.22: this copy is held for the requests that waited
+            # for its storage read. Members load it; everyone else waits for
+            # the release (then reads it from storage again).
+            if req_context.req_id in self._study_group[key][0]:
+                self._promoted_keys.discard(key)
+                self._study_stuck.pop(key, None)
+                return LookupResult.HIT
+            self._study_note_stuck("foreign", key, req_context)
+            return LookupResult.HIT_PENDING
         if primary_hit is LookupResult.HIT:
             if key in self._promoted_keys:
                 self._promoted_keys.discard(key)
-            else:
-                logger.warning(
-                    "!!! TRUE CPU CACHE HIT (no promotion) key=%s !!!", key
-                )
+                # study step 6 v7.19 (B): the taker owns an ownerless chunk
+                if key not in self._promoted_owner:
+                    self._promoted_owner[key] = req_context.req_id
+                    self._promoted_by_req.setdefault(
+                        req_context.req_id, set()
+                    ).add(key)
+                self._study_stuck.pop(key, None)
+                return LookupResult.HIT
+            if self._promoted_owner.get(key) == req_context.req_id:
+                # study step 6 v7.10: the requesting request's OWN promoted
+                # chunk stays a HIT on every re-walk. A walk that already saw
+                # (and discarded) it can defer on a later key (a second
+                # promotion job still in flight, a RETRY); before v7.10 the
+                # next walk then read the chunk as foreign -> HIT_PENDING with
+                # no holder to release it -> the request hung until FIFO
+                # eviction (2026-11-27: ~20 of 25 clients lost per mixed cell,
+                # the 1-token fetch cell stalled in 2 min).
+                self._study_stuck.pop(key, None)
+                return LookupResult.HIT
+            if _ALWAYS_FROM_STORAGE:
+                # study step 6 v3: CPU staging is never a read source under
+                # the mask. A hit on a key outside this manager's promotion
+                # bookkeeping is a foreign chunk (a GPU->CPU->storage store
+                # cascade in flight, or another request's promotion
+                # remnant). Do not serve it: report PENDING and let the
+                # caller retry. The mask removes the chunk at ref_cnt 0
+                # once its holder releases it, after which this lookup
+                # takes the storage path. (Serving these was the
+                # v4n_random 2026-11-25 leak: 5,105 P + 57,569 D
+                # "TRUE CPU CACHE HIT" warnings in ~4 min of mixed
+                # traffic; the midrun gate failed the cell.)
+                # study step 6 v7.19 (A): a READY chunk at ref_cnt 0 with no
+                # live owner has no holder that will ever release it. Remove
+                # it and take the storage path below.
+                if not self._study_drop_orphan(key, req_context):
+                    self._study_note_stuck("foreign", key, req_context)
+                    return LookupResult.HIT_PENDING
+                primary_hit = LookupResult.MISS
+        if primary_hit is LookupResult.HIT:
+            logger.warning(
+                "!!! TRUE CPU CACHE HIT (no promotion) key=%s !!!", key
+            )
             return LookupResult.HIT
         if primary_hit is LookupResult.HIT_PENDING:
+            # study step 6 v7.22: waiting for a storage read in flight -> a member of its group
+            _ws = self._study_promo_waiters.get(key)
+            if _ws is not None and req_context.req_id not in _ws:
+                _ws.add(req_context.req_id)
+                self._study_req_waiting.setdefault(req_context.req_id, set()).add(key)
+            self._study_note_stuck("write_pending", key, req_context)
             return LookupResult.HIT_PENDING
 
         any_retry = False
@@ -624,8 +734,238 @@ class TieringOffloadingManager(OffloadingManager):
             )
 
         if any_retry:
+            self._study_note_stuck("retry", key, req_context)
             return LookupResult.RETRY
+        self._study_stuck.pop(key, None)
         return LookupResult.MISS
+
+    # ---- study step 6 v7.22 helpers ---------------------------------------
+    def _study_promotion_done(self, transfer_job, success: bool) -> None:
+        """A storage read (promotion) of these keys has ended. For each key that other
+        requests were waiting for, hold the staged copy for the group."""
+        if not self._study_promo_waiters:
+            return
+        owner = transfer_job.req_context.req_id
+        now = time.monotonic()
+        grouped = extra = biggest = 0
+        for key in transfer_job.keys:
+            ws = self._study_promo_waiters.pop(key, None)
+            if ws is None:
+                continue
+            for r in ws:
+                s = self._study_req_waiting.get(r)
+                if s is not None:
+                    s.discard(key)
+                    if not s:
+                        del self._study_req_waiting[r]
+            ws.discard(owner)
+            if not success or not ws or key in self._study_group:
+                continue  # nobody else waited (or the read failed): the v7.21 path
+            chunk = self.primary_tier._policy.get(key)
+            if chunk is None or not chunk.is_ready:
+                continue
+            members = set(ws)
+            if self._study_alive(owner):
+                members.add(owner)  # a reader that already ended must not hold the group open
+            # the group's hold: one reference until every member is done
+            self.primary_tier.prepare_read([key], transfer_job.req_context)
+            self._study_group[key] = [members, now, transfer_job.req_context]
+            for r in members:
+                self._study_req_groups.setdefault(r, set()).add(key)
+            grouped += 1
+            extra += len(ws)
+            biggest = max(biggest, len(members))
+        if grouped:
+            self._study_share_jobs += 1
+            self._study_share_chunks += grouped
+            self._study_share_extra_loads += extra
+            n = self._study_share_jobs
+            if n <= 20 or n % 200 == 0:
+                logger.warning(
+                    "STUDY v7.22 storage read shared: chunks=%d largest_group=%d reader=%s "
+                    "total_jobs=%d total_chunks=%d total_extra_loads=%d holds_now=%d "
+                    "released=%d expired=%d",
+                    grouped, biggest, owner, n, self._study_share_chunks,
+                    self._study_share_extra_loads, len(self._study_group),
+                    self._study_holds_released, self._study_holds_expired,
+                )
+
+    def _study_alive(self, req_id: str) -> bool:
+        st = self._req_state.get(req_id)
+        return st is not None and not st.is_finished
+
+    def _study_member_done(self, key: OffloadKey, req_id: str, req_context) -> None:
+        """``req_id`` has loaded ``key`` (or has ended). Release the hold after the last member."""
+        g = self._study_group.get(key)
+        if g is None or req_id not in g[0]:
+            return
+        g[0].discard(req_id)
+        s = self._study_req_groups.get(req_id)
+        if s is not None:
+            s.discard(key)
+            if not s:
+                del self._study_req_groups[req_id]
+        if not g[0]:
+            self._study_release_hold(key, expired=False)
+
+    def _study_release_hold(self, key: OffloadKey, expired: bool) -> None:
+        g = self._study_group.pop(key, None)
+        if g is None:
+            return
+        for r in g[0]:
+            s = self._study_req_groups.get(r)
+            if s is not None:
+                s.discard(key)
+                if not s:
+                    del self._study_req_groups[r]
+        chunk = self.primary_tier._policy.get(key)
+        if chunk is not None and chunk.is_ready and chunk.ref_cnt > 0:
+            # drops the group's reference; under the mask the chunk is removed at ref_cnt 0
+            self.primary_tier.complete_load([key], g[2])
+        if expired:
+            self._study_holds_expired += 1
+        else:
+            self._study_holds_released += 1
+
+    def _study_expire_holds(self) -> None:
+        """Safety net: no hold may outlive _STUDY_HOLD_MAX_S."""
+        now = time.monotonic()
+        old = [k for k, g in self._study_group.items() if now - g[1] > _STUDY_HOLD_MAX_S]
+        for key in old:
+            g = self._study_group[key]
+            n = self._study_holds_expired
+            if n < 50 or n % 100 == 0:
+                logger.warning(
+                    "STUDY v7.22 HOLD EXPIRED (forced release): key=%s age_s=%.0f "
+                    "members_left=%s total_expired=%d",
+                    key, now - g[1], sorted(g[0])[:5], n + 1,
+                )
+            self._study_release_hold(key, expired=True)
+
+    # ---- study step 6 v7.21 helper ----------------------------------------
+    def _study_confirm_stored(self, tier, transfer_job) -> None:
+        """A store of these keys to ``tier`` just succeeded: correct any cached
+        'not there' lookup verdict for them (see codepl_v721_patch.py)."""
+        if not _STUDY_STORE_CONFIRMS:
+            return
+        lm = getattr(tier, "_lookup_manager", None)
+        states = getattr(lm, "_lookup_state", None)
+        if states is None:
+            return
+        fixed = reprobed = 0
+        for key in transfer_job.keys:
+            st = states.get(key)
+            if st is None or st.result is True:
+                continue
+            phase = getattr(st.phase, "name", "")
+            if phase == "RESOLVED":
+                st.result = True
+                fixed += 1
+            elif phase == "IN_FLIGHT":
+                # The probe left before the write finished and may come back
+                # False. Supersede it: a new generation makes the old result
+                # be ignored, and the key is probed again at the next flush.
+                st.generation = lm._next_generation
+                lm._next_generation += 1
+                st.phase = type(st.phase).PENDING
+                st.result = None
+                lm._lookup_batch.append((key, transfer_job.req_context, st.generation))
+                reprobed += 1
+        if fixed or reprobed:
+            before = self._study_verdicts_fixed
+            self._study_verdicts_fixed += fixed
+            self._study_verdicts_reprobed += reprobed
+            if before < 20 or before // 100 != self._study_verdicts_fixed // 100 or reprobed:
+                logger.warning(
+                    "STUDY v7.21 stale lookup verdict corrected after store: "
+                    "fixed=%d reprobed=%d request=%s total_fixed=%d total_reprobed=%d",
+                    fixed, reprobed, transfer_job.req_context.req_id,
+                    self._study_verdicts_fixed, self._study_verdicts_reprobed,
+                )
+
+    # ---- study step 6 v7.19 helpers ---------------------------------------
+    def _study_drop_orphan(self, key: OffloadKey, req_context: ReqContext) -> bool:
+        """Remove a READY, unreferenced, ownerless staging chunk. True if removed."""
+        primary = self.primary_tier
+        chunk = primary._policy.get(key)
+        if chunk is None or not chunk.is_ready or chunk.ref_cnt != 0:
+            return False
+        owner = self._promoted_owner.get(key)
+        if owner is not None:
+            # (D) deadlock breaker: the owner is alive but has left this
+            # ready chunk unread for _STUDY_STEAL_S while it has no storage
+            # read of its own in flight or queued, so it is not waiting on
+            # storage. With shared prefixes two requests can each own a
+            # chunk the other needs; neither can ever load. Take the chunk
+            # away from the owner; both sides re-read from storage.
+            entry = self._study_stuck.get(key)
+            if (
+                entry is None
+                or entry[0] != "foreign"
+                or time.monotonic() - entry[1] < _STUDY_STEAL_S
+                or any(
+                    j.transfer_job.is_promotion
+                    and j.transfer_job.req_context.req_id == owner
+                    for j in self._jobs.values()
+                )
+                or any(owner in d for d in self._pending_load_submissions.values())
+            ):
+                return False
+            del self._promoted_owner[key]
+            owned = self._promoted_by_req.get(owner)
+            if owned is not None:
+                owned.discard(key)
+            self._study_taken_from_owner += 1
+            n = self._study_taken_from_owner
+            if n <= 20 or n % 100 == 0:
+                logger.warning(
+                    "STUDY v7.19 staging chunk taken from idle owner: key=%s "
+                    "owner=%s request=%s waited_s=%.1f total_taken=%d",
+                    key, owner, req_context.req_id,
+                    time.monotonic() - entry[1], n,
+                )
+        primary._policy.remove(key)
+        primary._free_chunk(chunk)
+        primary._num_evictable_cache_chunks -= 1
+        assert primary._num_evictable_cache_chunks >= 0
+        self._study_stuck.pop(key, None)
+        if owner is not None:
+            return True
+        self._study_orphans_dropped += 1
+        n = self._study_orphans_dropped
+        if n <= 20 or n % 100 == 0:
+            logger.warning(
+                "STUDY v7.19 orphan staging chunk removed: key=%s request=%s "
+                "total_removed=%d",
+                key, req_context.req_id, n,
+            )
+        return True
+
+    def _study_note_stuck(self, kind: str, key: OffloadKey, req_context: ReqContext) -> None:
+        """Log a key that stays unresolved for longer than _STUDY_STUCK_S."""
+        now = time.monotonic()
+        entry = self._study_stuck.get(key)
+        if entry is None or entry[0] != kind:
+            if len(self._study_stuck) < 200_000:
+                self._study_stuck[key] = [kind, now, 0.0]
+            return
+        if now - entry[1] < _STUDY_STUCK_S or now - entry[2] < 60.0:
+            return
+        entry[2] = now
+        chunk = self.primary_tier._policy.get(key)
+        owner = self._promoted_owner.get(key)
+        logger.warning(
+            "STUDY v7.19 stuck lookup: kind=%s key=%s request=%s age_s=%.0f "
+            "chunk=%s ready=%s ref_cnt=%s in_promoted_keys=%s owner=%s "
+            "owner_alive=%s jobs_in_flight=%d pending_promotions=%d",
+            kind, key, req_context.req_id, now - entry[1],
+            "present" if chunk is not None else "absent",
+            getattr(chunk, "is_ready", None), getattr(chunk, "ref_cnt", None),
+            key in self._promoted_keys, owner,
+            owner in self._req_state if owner is not None else None,
+            len(self._jobs),
+            sum(len(v) for v in self._pending_load_submissions.values()),
+        )
 
     def _initiate_promotion(
         self,
@@ -685,6 +1025,9 @@ class TieringOffloadingManager(OffloadingManager):
         entry = tier_pending[ctx_id]
         entry.keys.extend(primary_write_result.keys_to_store)
         entry.chunk_ids.extend(store_spec.chunk_ids)
+        if _ALWAYS_FROM_STORAGE and _STUDY_SHARE:
+            # study step 6 v7.22: a storage read of this key is now in flight
+            self._study_promo_waiters[key] = set()
         return True
 
     def _flush_pending_promotions(self) -> None:
@@ -760,6 +1103,10 @@ class TieringOffloadingManager(OffloadingManager):
 
         """
         self.primary_tier.complete_load(keys, req_context)
+        if self._study_group:
+            # study step 6 v7.22: this request has loaded its shared chunks
+            for _k in keys:
+                self._study_member_done(_k, req_context.req_id, req_context)
 
     @override
     def prepare_store(
@@ -994,6 +1341,17 @@ class TieringOffloadingManager(OffloadingManager):
         exclude_tier_idx: int | None = None,
     ) -> None:
         self.primary_tier.on_request_finished(req_context)
+        # study step 6 v7.10: release this request's promotion ownership
+        for _k in self._promoted_by_req.pop(req_context.req_id, ()):
+            if self._promoted_owner.get(_k) == req_context.req_id:
+                del self._promoted_owner[_k]
+        # study step 6 v7.22: a request that ends leaves every wait list and group
+        for _k in self._study_req_waiting.pop(req_context.req_id, ()):
+            _ws = self._study_promo_waiters.get(_k)
+            if _ws is not None:
+                _ws.discard(req_context.req_id)
+        for _k in list(self._study_req_groups.get(req_context.req_id, ())):
+            self._study_member_done(_k, req_context.req_id, req_context)
         state = self._req_state[req_context.req_id]
         state.is_finished = True
         self._maybe_finalize_request(req_context.req_id, exclude_tier_idx)
@@ -1040,6 +1398,8 @@ class TieringOffloadingManager(OffloadingManager):
         # lookup()/prepare_store() were never called (e.g. no requests
         # scheduled but a tier still has_pending_work()).
         self._maybe_process_finished_jobs()
+        if self._study_group:
+            self._study_expire_holds()  # study step 6 v7.22 safety net
 
         for tier in self.secondary_tiers:
             tier.serve_external_requests(self._tier_parents[tier])
@@ -1109,6 +1469,13 @@ class TieringOffloadingManager(OffloadingManager):
         # called so no tier I/O is touching that memory.
         self._pending_load_submissions.clear()
         self._promoted_keys.clear()
+        self._promoted_owner.clear()
+        self._promoted_by_req.clear()
+        # study step 6 v7.22 (the primary tier is reset right below; holds go with it)
+        self._study_promo_waiters.clear()
+        self._study_req_waiting.clear()
+        self._study_group.clear()
+        self._study_req_groups.clear()
         self._metrics.assert_idle()
 
         finished_req_ids = []

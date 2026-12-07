@@ -51,10 +51,11 @@ def snapshot(states, manager, target_id):
             continue
         if status != "RUNNING" and not earlier:
             continue
-        if len(state.group_states) != 1:
-            raise ValueError("One KV group required")
-        chunk = state.config.kv_group_configs[0].tokens_per_chunk
-        cached = state.group_states[0].num_hit_chunks * chunk
+        # v7.28: several KV groups (hybrid models) -> the first full-attention group carries the hit length
+        _g = next((i for i, c in enumerate(state.config.kv_group_configs)
+                   if getattr(c, "sliding_window_size_in_chunks", None) is None), 0)
+        chunk = state.config.kv_group_configs[_g].tokens_per_chunk
+        cached = state.group_states[_g].num_hit_chunks * chunk
         if not 0 <= cached <= req.num_prompt_tokens:
             raise ValueError("Invalid accepted cache geometry")
         tokens = req.num_prompt_tokens - cached

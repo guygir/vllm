@@ -1680,8 +1680,28 @@ class OffloadingConnectorScheduler:
         if request.skip_reading_prefix_cache or self._routing_force_direct:
             num_hit_tokens = 0
         else:
+            # study step 6: engine-side co-depletion controller. Inert unless
+            # QBENCH_CODEPLETE=1; only acts when the router sent no load cap.
+            _klookup_defer = False
+            if (req_status.max_load_tokens is None
+                    and os.environ.get("QBENCH_CODEPLETE") == "1"):
+                from vllm.v1.study_queue import codeplete as _codeplete
+
+                _cap = _codeplete.cap_for(self, req_status)
+                if _cap is not None:
+                    req_status.max_load_tokens = _cap
+                elif _codeplete.klookup_waiting(req_status):
+                    # v7.5 klookup: storage discovery (inspect_lookup, no
+                    # promotion) is still pending and nothing is decided.
+                    # The native lookup would start loading the prefix, so
+                    # skip it and defer like a pending native lookup.
+                    _klookup_defer = True
             lookup_start = time.monotonic()
-            num_hit_tokens = self._routing_lookup(req_status, max_num_new_tokens)
+            if _klookup_defer:
+                num_hit_tokens = None
+            else:
+                num_hit_tokens = self._routing_lookup(
+                    req_status, max_num_new_tokens)
             self._connector_stats.observe_histogram(
                 _ConnectorMetricName.LOOKUP_SYNC_DELAY,
                 time.monotonic() - lookup_start,
@@ -1784,7 +1804,13 @@ class OffloadingConnectorScheduler:
             # Move to the back so the next step starts with the others.
             del self._lookups_to_advance[req_id]
             req_status.update_offload_keys()
-            if self._poll_waiting_discovery(req_status):
+            if (os.environ.get("QBENCH_LOOKUP_TICK") == "1"
+                    and not (req_status.max_load_tokens is None
+                             and os.environ.get("QBENCH_CODEPLETE") == "1")):
+                # study v7.11: the user's 81755dd7e6 tick, full lookup restored
+                if self._lookup(req_status, None) is None:
+                    self._lookups_to_advance[req_id] = None
+            elif self._poll_waiting_discovery(req_status):
                 self._lookups_to_advance[req_id] = None
 
     def _poll_waiting_discovery(self, req_status: RequestOffloadState) -> bool:
