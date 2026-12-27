@@ -17,6 +17,9 @@ import numpy as np
 import pytest
 import torch
 
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.fetch_or_recompute.monitors import (  # noqa: E501
+    StorageMonitor,
+)
 from vllm.v1.kv_offload.base import (
     Locality,
     LookupResult,
@@ -1021,3 +1024,24 @@ def test_fs_tier_cross_tp_round_trip(tmp_path):
         assert torch.allclose(reader_tensor[1], expected)
     finally:
         reader.shutdown()
+
+
+def test_transfer_observer(fs_tier):
+    tier, _ = fs_tier
+    observer = StorageMonitor(
+        tier.block_size_bytes, tier.n_read_threads, tier.n_write_threads, 1.0
+    )
+    tier.transfer_observer = observer
+    keys = [key(i) for i in range(_NUM_BLOCKS)]
+    tier.submit_store(make_job(1, keys))
+    assert all(result.success for result in drain(tier))
+    assert not observer._finished
+
+    before = time.monotonic()
+    tier.submit_load(make_job(2, keys, is_promotion=True))
+    assert all(result.success for result in drain(tier))
+    (finished,) = observer._finished
+    assert finished.num_bytes == _NUM_BLOCKS * tier.block_size_bytes
+    assert before <= finished.start < finished.end <= time.monotonic()
+    assert observer.last_read_end(_CTX.req_id) == finished.end
+    assert not observer._active
