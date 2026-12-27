@@ -21,6 +21,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.events import (
     OffloadingEventsTracker,
     get_offloading_event_group_spec,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.fetch_or_recompute.controller import (  # noqa: E501
+    FetchOrRecomputeConfig,
+    FetchOrRecomputeController,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
     _ConnectorMetricName,
@@ -566,6 +570,7 @@ class OffloadingConnectorScheduler:
         spec: OffloadingSpec,
         vllm_config: VllmConfig,
         kv_cache_config: KVCacheConfig,
+        controller_config: FetchOrRecomputeConfig | None = None,
     ):
         self.config = SchedulerOffloadConfig.from_spec(
             spec, vllm_config, kv_cache_config
@@ -632,6 +637,15 @@ class OffloadingConnectorScheduler:
         self._block_id_to_pending_jobs: dict[int, set[int]] = {}
 
         self._events_tracker = OffloadingEventsTracker(spec.kv_events_config)
+
+        self._controller: FetchOrRecomputeController | None = None
+        if controller_config is not None:
+            self._controller = FetchOrRecomputeController(
+                controller_config,
+                self.manager,
+                self.config.kv_group_configs,
+                vllm_config.scheduler_config,
+            )
 
     def _maybe_observe_lookup_async_delay(
         self, req_status: RequestOffloadState
@@ -1079,7 +1093,14 @@ class OffloadingConnectorScheduler:
             num_hit_tokens = 0
         else:
             lookup_start = time.monotonic()
-            num_hit_tokens = self._lookup(req_status, max_num_new_tokens)
+            if (
+                self._controller is not None
+                and req_status.max_load_tokens is None
+                and not self._controller.decide(req_status)
+            ):
+                num_hit_tokens = None
+            else:
+                num_hit_tokens = self._lookup(req_status, max_num_new_tokens)
             self._connector_stats.observe_histogram(
                 _ConnectorMetricName.LOOKUP_SYNC_DELAY,
                 time.monotonic() - lookup_start,
@@ -1090,6 +1111,8 @@ class OffloadingConnectorScheduler:
             else:
                 self._maybe_observe_lookup_async_delay(req_status)
         req_status.update_num_hit_chunks(num_computed_tokens + (num_hit_tokens or 0))
+        if self._controller is not None:
+            self._controller.on_lookup(req_status, num_hit_tokens)
 
         return num_hit_tokens, bool(num_hit_tokens)
 
@@ -1778,6 +1801,12 @@ class OffloadingConnectorScheduler:
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
         self._update_req_states(scheduler_output)
+        if self._controller is not None:
+            self._controller.on_step_scheduled(scheduler_output)
+            # The scheduler skips waiting requests once a step is full. Repeat
+            # their lookups here, so that their reads start and advance.
+            for req_id in self._controller.pending_lookups():
+                self._lookup(self._req_status[req_id])
         schedule_end_context = ScheduleEndContext(
             new_req_ids=[req.req_id for req in scheduler_output.scheduled_new_reqs],
             preempted_req_ids=scheduler_output.preempted_req_ids or (),
@@ -1837,6 +1866,10 @@ class OffloadingConnectorScheduler:
         continue to be called even when no requests are scheduled.
         """
         return bool(self._jobs) or self.manager.has_pending_work()
+
+    def on_step_output(self, scheduler_output: SchedulerOutput) -> None:
+        if self._controller is not None:
+            self._controller.on_step_output(scheduler_output)
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         """Update KVConnector state from worker-side connectors output.
@@ -1958,6 +1991,8 @@ class OffloadingConnectorScheduler:
             return False, None
 
         self._maybe_observe_lookup_async_delay(req_status)
+        if self._controller is not None:
+            self._controller.on_request_finished(request.request_id)
 
         # Update offload keys with final block hash so _build_store_jobs can
         # create store jobs for the last block(s) on the next schedule step.

@@ -28,6 +28,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     build_offloading_config,
     get_offloading_group_ids,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.offloading.fetch_or_recompute.controller import (  # noqa: E501
+    FetchOrRecomputeConfig,
+)
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.metrics import (
     OffloadingConnectorStats,
     OffloadPromMetrics,
@@ -91,7 +94,10 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
         self.connector_worker: OffloadingConnectorWorker | None = None
         if role == KVConnectorRole.SCHEDULER:
             self.connector_scheduler = OffloadingConnectorScheduler(
-                spec, vllm_config, kv_cache_config
+                spec,
+                vllm_config,
+                kv_cache_config,
+                FetchOrRecomputeConfig.from_extra_config(spec.extra_config),
             )
         elif role == KVConnectorRole.WORKER:
             self.connector_worker = OffloadingConnectorWorker(
@@ -196,6 +202,10 @@ class OffloadingConnector(KVConnectorBase_V1, SupportsHMA):
     def has_pending_push_work(self) -> bool:
         assert self.connector_scheduler is not None
         return self.connector_scheduler.has_pending_push_work()
+
+    def on_step_output(self, scheduler_output: SchedulerOutput) -> None:
+        assert self.connector_scheduler is not None
+        self.connector_scheduler.on_step_output(scheduler_output)
 
     def update_connector_output(self, connector_output: KVConnectorOutput):
         assert self.connector_scheduler is not None

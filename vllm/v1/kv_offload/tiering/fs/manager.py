@@ -58,6 +58,9 @@ from vllm.v1.kv_offload.tiering.fs.io import (
 from vllm.v1.kv_offload.tiering.fs.thread_pool import DualQueueThreadPool, Task
 
 if TYPE_CHECKING:
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.fetch_or_recompute.monitors import (  # noqa: E501
+        StorageMonitor,
+    )
     from vllm.v1.kv_offload.base import OffloadingSpec
 
 logger = init_logger(__name__)
@@ -139,6 +142,11 @@ class FileSystemTierManager(SecondaryTierManager):
             offloading_spec, primary_kv_view, tier_type, backpressure_detector
         )
         self.locality = Locality(locality) if locality is not None else None
+
+        self.n_read_threads = n_read_threads
+        self.n_write_threads = n_write_threads
+        # Optional: told when the I/O threads start and end each job.
+        self.transfer_observer: StorageMonitor | None = None
 
         self.events: list[OffloadingEvent] | None = None
         if enable_kv_events:
@@ -228,6 +236,20 @@ class FileSystemTierManager(SecondaryTierManager):
                 offset=int(bid) * self._block_size,
             )
 
+    def _observed(
+        self,
+        job_metadata: TransferJob,
+        make_batch_fn: Callable[[list[Task]], Callable[[], None]],
+    ) -> Callable[[list[Task]], Callable[[], None]]:
+        if self.transfer_observer is None:
+            return make_batch_fn
+        return self.transfer_observer.observe(
+            job_metadata.req_context.req_id,
+            len(job_metadata.keys),
+            job_metadata.is_promotion,
+            make_batch_fn,
+        )
+
     @override
     def submit_store(self, job_metadata: TransferJob) -> None:
         keys = list(job_metadata.keys)
@@ -249,7 +271,7 @@ class FileSystemTierManager(SecondaryTierManager):
             job_metadata.job_id,
             len(keys),
             self._tasks_from_jobmetadata(job_metadata),
-            make_batch_fn=make_batch_fn,
+            make_batch_fn=self._observed(job_metadata, make_batch_fn),
         )
 
     @override
@@ -293,7 +315,7 @@ class FileSystemTierManager(SecondaryTierManager):
             job_id,
             len(keys),
             self._tasks_from_jobmetadata(job_metadata),
-            make_batch_fn=make_batch_fn,
+            make_batch_fn=self._observed(job_metadata, make_batch_fn),
         )
 
     @override

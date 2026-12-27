@@ -576,6 +576,13 @@ class KVConnectorBase_V1(ABC):
         """
         return
 
+    def on_step_output(self, scheduler_output: SchedulerOutput) -> None:
+        """Called by the scheduler when the output of a step arrives.
+
+        The default implementation is a no-op.
+        """
+        return
+
     def request_finished(
         self,
         request: "Request",

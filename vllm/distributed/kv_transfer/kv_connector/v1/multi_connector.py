@@ -463,6 +463,10 @@ class MultiConnector(KVConnectorBase_V1, SupportsHMA):
         for c in self._connectors:
             c.on_new_request(request)
 
+    def on_step_output(self, scheduler_output: SchedulerOutput) -> None:
+        for c in self._connectors:
+            c.on_step_output(scheduler_output)
+
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> MultiKVConnectorMetadata:
