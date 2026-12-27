@@ -17,6 +17,8 @@ Easy, fast, and cheap LLM serving for everyone
 🔥 We have built a vLLM website to help you get started with vLLM. Please visit [vllm.ai](https://vllm.ai) to learn more.
 For events, please visit [vllm.ai/events](https://vllm.ai/events) to join us.
 
+> **This branch** adds a controller that decides per request whether to fetch stored KV or recompute it: [how it works](vllm/distributed/kv_transfer/kv_connector/v1/offloading/fetch_or_recompute/README.md).
+
 ---
 
 ## About
