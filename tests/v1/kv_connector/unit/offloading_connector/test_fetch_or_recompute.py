@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+import math
 from types import SimpleNamespace
 
 import pytest
@@ -137,6 +138,25 @@ def test_storage_speed_after_idle_window(clock):
     clock.now += monitors_module.FIT_WINDOW_S + 1
     # No recent reads: the long-term speed is used.
     assert monitor.bytes_per_second() == pytest.approx(2000)
+
+
+def test_probe_speed_lasts_until_there_are_enough_reads(clock):
+    monitor = make_storage_monitor()
+    assert monitor.idle_since() == clock.now
+    monitor.start_probe("probe")
+
+    def run():
+        assert monitor.idle_since() == math.inf  # a read is running
+        clock.advance(0.1)
+
+    transfer(monitor, "probe", 10, run)
+    assert monitor.idle_since() == clock.now
+    assert monitor.bytes_per_second() == pytest.approx(10_000)
+    for i in range(3):
+        read(monitor, clock, f"r{i}", num_blocks=10, seconds=0.5)
+    clock.now += monitors_module.REFIT_S
+    assert monitor.bytes_per_second() == pytest.approx(2500)
+    assert monitor._probe_speed is None
 
 
 def test_failed_reads_and_writes_do_not_count(clock):
@@ -308,7 +328,7 @@ def test_stored_prefix(
     controller = make_controller(in_storage, in_cpu)
     request = make_request(num_prompt_tokens, num_local_tokens=num_local_tokens)
     prefix = controller._find_stored_prefix(request)
-    assert prefix == (end, num_blocks * BLOCK_BYTES)
+    assert prefix == (end, num_blocks * BLOCK_BYTES, True)
 
 
 def test_stored_prefix_ends_where_window_groups_can_resume():
@@ -316,10 +336,11 @@ def test_stored_prefix_ends_where_window_groups_can_resume():
     controller = make_controller(in_storage, groups=(Group(), Group(window=1)))
     prefix = controller._find_stored_prefix(make_request(55, num_groups=2))
     # Three chunks of the first group, the latest one of the second.
-    assert prefix == (30, 4 * BLOCK_BYTES)
+    assert prefix == (30, 4 * BLOCK_BYTES, True)
 
     controller = make_controller(stored(5), groups=(Group(), Group(window=1)))
-    assert controller._find_stored_prefix(make_request(55, num_groups=2)) == (0, 0)
+    prefix = controller._find_stored_prefix(make_request(55, num_groups=2))
+    assert prefix == (0, 0, True)
 
 
 def test_decision_waits_for_lookup(clock):
@@ -332,13 +353,19 @@ def test_decision_waits_for_lookup(clock):
     request.deferred_lookup_start_time = clock.now
     clock.now += 1
     assert not controller.decide(request)
-    # After the timeout, the whole prompt is assumed to be stored.
-    clock.now += 1.5
-    assert controller._find_stored_prefix(request).end == 50
-
     in_storage.update(stored(3))
     assert controller.decide(request)
     assert request.max_load_tokens == 30
+
+
+def test_lookup_timeout(clock):
+    controller = make_controller(stored(3, answer=RETRY), lookup_timeout_seconds=2.0)
+    request = make_request(55)
+    request.deferred_lookup_start_time = clock.now
+    clock.now += 2.5
+    # The whole prompt is assumed to be stored.
+    assert controller.decide(request)
+    assert request.max_load_tokens == 50
 
 
 def decide(controller, *args, **kwargs) -> int:
@@ -364,6 +391,95 @@ def test_decision_follows_storage_speed(clock, bytes_per_second, expected):
     # Nothing is stored for this request.
     controller._storage_tier.answers = {}
     assert decide(controller, 1005, "new") == 0
+
+
+def make_slow_storage_controller(answers, groups=None):
+    """Recomputing 1,000 tokens takes 1 s, reading 100 chunks 10,000 s."""
+    controller = make_controller(
+        answers,
+        groups=groups,
+        initial_storage_bytes_per_second=1.0,
+        initial_prefill_tokens_per_second=1000.0,
+    )
+    controller._num_initial_fetches = controller_module._NUM_INITIAL_FETCHES
+    return controller
+
+
+def test_recompute_without_waiting_for_lookup(clock):
+    controller = make_slow_storage_controller(stored(100, answer=RETRY))
+    request = make_request(1005)
+    # The first lookup only asks the storage.
+    assert not controller.decide(request)
+    request.deferred_lookup_start_time = clock.now
+    # Recomputing wins even if the whole prompt is stored.
+    assert controller.decide(request)
+    assert request.max_load_tokens == 0
+
+
+def test_early_checks_are_spaced(clock, monkeypatch):
+    controller = make_slow_storage_controller(stored(100, answer=RETRY))
+    checks = []
+
+    def should_fetch(*_):
+        checks.append(clock.now)
+        clock.advance(0.001)
+        return True
+
+    monkeypatch.setattr(controller, "_should_fetch", should_fetch)
+    request = make_request(1005)
+    request.deferred_lookup_start_time = start = clock.now
+    while clock.now < start + 0.1:
+        assert not controller.decide(request)
+        clock.advance(0.001)
+    # Each check took 1 ms, so the next one comes 40 ms later.
+    assert len(checks) == 3
+    controller.on_request_finished("r")
+    assert not controller._next_early_check
+
+
+def test_probe_measures_an_idle_storage_again(clock, monkeypatch):
+    monkeypatch.setattr(controller_module, "_PROBE_BYTES", 10.0 * BLOCK_BYTES)
+    controller = make_slow_storage_controller(stored(100))
+    storage = controller._storage
+    after = controller_module._PROBE_AFTER_S
+
+    def probes(request_id) -> bool:
+        num_tokens = decide(controller, 1005, request_id)
+        controller.on_request_finished(request_id)
+        assert num_tokens in (0, 100)  # a probe reads only ten chunks
+        return num_tokens > 0
+
+    # Each probe doubles the wait, up to four times.
+    for i, backoff in enumerate((1, 2, 4, 4)):
+        clock.now += after * backoff - 1
+        assert not probes(f"early{i}")
+        clock.now += 1
+        assert probes(f"probe{i}")
+        assert not probes(f"late{i}")
+
+    # The read of the probe is fast, so the next request fetches everything.
+    read(storage, clock, "probe3", num_blocks=10, seconds=0.001)
+    assert storage.bytes_per_second() == pytest.approx(1e6)
+    assert decide(controller, 1005) == 1000
+    assert controller._probe_backoff == 1
+
+
+def test_no_probe_while_a_read_waits(clock):
+    controller = make_slow_storage_controller(stored(100))
+    decide(controller, 1005, "fetching")
+    controller._waiting["fetching"].ready_at = None
+    clock.now += controller_module._PROBE_AFTER_S
+    assert decide(controller, 1005) == 0
+
+
+def test_probe_reads_all_for_window_groups(clock, monkeypatch):
+    monkeypatch.setattr(controller_module, "_PROBE_BYTES", 10.0 * BLOCK_BYTES)
+    controller = make_slow_storage_controller(
+        {**stored(100), **stored(100, group=1)}, (Group(), Group(window=1))
+    )
+    clock.now += controller_module._PROBE_AFTER_S
+    # They can resume only at the end of the stored part.
+    assert decide(controller, 1005, num_groups=2) == 1001
 
 
 def test_decision_counts_the_other_waiting_requests(clock):
@@ -463,6 +579,7 @@ def test_scheduler_applies_decision(
 
     controller = make_controller({})
     controller._storage_tier.lookup = lambda key, req_context: HIT
+    controller._num_initial_fetches = controller_module._NUM_INITIAL_FETCHES
     monkeypatch.setattr(controller, "_should_fetch", lambda *_: fetch)
     runner.connector_scheduler._controller = controller
     runner.manager.lookup.return_value = HIT

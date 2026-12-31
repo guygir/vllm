@@ -96,6 +96,14 @@ class StorageMonitor:
         self._reads_time_at = 0.0
         # Per number of concurrent reads: smoothed bytes/s of one read, samples.
         self._read_speeds: dict[int, tuple[float, int]] = {}
+        # End of the last read of any request.
+        self._last_read_end = time.monotonic()
+        # The request that reads to measure the speed, its first read start and
+        # bytes, and the speed while there are too few other recent reads.
+        self._probe_request: str | None = None
+        self._probe_start = math.inf
+        self._probe_bytes = 0.0
+        self._probe_speed: float | None = None
 
         self._fitted_speed: float | None = None
         self._fitted_concurrency = _DEFAULT_CONCURRENCY
@@ -161,6 +169,12 @@ class StorageMonitor:
 
             num_bytes = float(transfer.num_blocks * self._block_bytes)
             self._finished.append(_FinishedRead(transfer.start, now, num_bytes))
+            self._last_read_end = now
+            if transfer.request_id == self._probe_request:
+                self._probe_start = min(self._probe_start, transfer.start)
+                self._probe_bytes += num_bytes
+                self._probe_speed = self._probe_bytes / (now - self._probe_start)
+                self._fitted_at = -math.inf
             read_bytes, _ = self._read_by_request.get(transfer.request_id, (0.0, 0.0))
             self._read_by_request[transfer.request_id] = (read_bytes + num_bytes, now)
 
@@ -183,6 +197,20 @@ class StorageMonitor:
             read = self._read_by_request.get(request_id)
         return read[1] if read else None
 
+    def idle_since(self) -> float:
+        """End of the last read, or infinity while one is running."""
+        with self._lock:
+            if any(t.is_read for t in self._active):
+                return math.inf
+            return self._last_read_end
+
+    def start_probe(self, request_id: str) -> None:
+        """Take the speed of this request's reads until there are enough others."""
+        with self._lock:
+            self._probe_request = request_id
+            self._probe_start = math.inf
+            self._probe_bytes = 0.0
+
     def bytes_per_second(self) -> float:
         """Speed of the storage while it is busy."""
         now = time.monotonic()
@@ -193,7 +221,10 @@ class StorageMonitor:
                 self._fitted_speed = self._busy_speed()
                 self._fitted_concurrency = self._fit_concurrency()
                 self._fitted_at = now
-            return self._fitted_speed or self._busy_speed() or self._long_term_speed()
+            speed = self._fitted_speed or self._busy_speed()
+            if speed is not None:
+                self._probe_speed = None
+            return speed or self._probe_speed or self._long_term_speed()
 
     def _fit_concurrency(self) -> int:
         """How many reads the storage served at once, judged by their end times."""

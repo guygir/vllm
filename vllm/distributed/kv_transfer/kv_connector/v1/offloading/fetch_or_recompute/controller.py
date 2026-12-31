@@ -5,6 +5,7 @@
 See README.md in this directory.
 """
 
+import math
 import time
 from collections import deque
 from collections.abc import Mapping
@@ -51,6 +52,14 @@ _MIN_ARRIVALS = 3
 # How far to look back for a chunk boundary stored in every KV cache group.
 _MAX_BOUNDARY_LOOKBACK_CHUNKS = 64
 _MAX_LOOKUPS_PER_STEP = 32
+# While the storage has not answered a lookup, checking whether to recompute
+# anyway may take this share of the time.
+_MAX_EARLY_CHECK_SHARE = 1 / 40
+# After this long without a read, a request reads a part of its prefix, to measure
+# the storage speed again. Every such probe doubles the wait for the next one.
+_PROBE_AFTER_S = 120.0
+_MAX_PROBE_BACKOFF = 4
+_PROBE_BYTES = 1e9
 
 
 @dataclass(frozen=True)
@@ -80,6 +89,8 @@ class _StoredPrefix(NamedTuple):
     end: int
     # Bytes to read from storage to load them.
     read_bytes: float
+    # False if the storage has not answered yet: `end` is the best case.
+    is_known: bool = True
 
 
 @dataclass(slots=True)
@@ -151,6 +162,11 @@ class FetchOrRecomputeController:
         # Recent decisions: time, tokens to compute, bytes to read.
         self._decisions: deque[tuple[float, int, float]] = deque()
         self._num_initial_fetches = 0
+        self._probe_backoff = 1
+        self._last_probe = -math.inf
+        # Per request that waits for the storage to answer: when to check next
+        # whether to recompute anyway.
+        self._next_early_check: dict[str, float] = {}
         # Steps on the GPU: scheduler output, start.
         self._running_steps: deque[tuple[SchedulerOutput, float]] = deque()
         # Per request: prompt tokens cached or scheduled so far.
@@ -224,6 +240,7 @@ class FetchOrRecomputeController:
     def on_request_finished(self, request_id: str) -> None:
         self._waiting.pop(request_id, None)
         self._scheduled.pop(request_id, None)
+        self._next_early_check.pop(request_id, None)
         self._storage.forget(request_id)
 
     # Decision.
@@ -240,12 +257,23 @@ class FetchOrRecomputeController:
             return True
 
         prefix = self._find_stored_prefix(req_status)
-        if prefix is None:
-            return False
+        if not prefix.is_known and not self._lookup_timed_out(req_status):
+            if not self._recompute_early(req_status, prefix):
+                return False
+            prefix = _StoredPrefix(num_local_tokens, 0.0)
+        self._next_early_check.pop(request_id, None)
 
-        fetch = prefix.end > num_local_tokens and self._should_fetch(
-            num_prompt_tokens, num_local_tokens, prefix
-        )
+        fetch = False
+        if prefix.end > num_local_tokens:
+            if prefix.read_bytes and self._num_initial_fetches < _NUM_INITIAL_FETCHES:
+                self._num_initial_fetches += 1
+                fetch = True
+            elif self._should_fetch(num_prompt_tokens, num_local_tokens, prefix):
+                self._probe_backoff = 1
+                fetch = True
+            elif prefix.is_known and prefix.read_bytes and self._probe_is_due():
+                prefix = self._start_probe(request_id, num_local_tokens, prefix)
+                fetch = True
         num_tokens = num_prompt_tokens - (prefix.end if fetch else num_local_tokens)
         read_bytes = prefix.read_bytes if fetch else 0.0
         now = time.monotonic()
@@ -261,9 +289,65 @@ class FetchOrRecomputeController:
         req_status.max_load_tokens = max_load_tokens
         return True
 
-    def _find_stored_prefix(
-        self, req_status: "RequestOffloadState"
-    ) -> _StoredPrefix | None:
+    def _lookup_timed_out(self, req_status: "RequestOffloadState") -> bool:
+        waiting_since = req_status.deferred_lookup_start_time
+        return (
+            waiting_since is not None
+            and time.monotonic() - waiting_since > self._config.lookup_timeout_seconds
+        )
+
+    def _recompute_early(
+        self, req_status: "RequestOffloadState", best_case: _StoredPrefix
+    ) -> bool:
+        """Whether recomputing wins even if all that may be stored is stored. Then
+        there is no need to wait for the answer of the storage."""
+        request_id = req_status.req.request_id
+        start = time.monotonic()
+        if (
+            # The first lookup only asks the storage.
+            req_status.deferred_lookup_start_time is None
+            or self._num_initial_fetches < _NUM_INITIAL_FETCHES
+            or start < self._next_early_check.get(request_id, start)
+        ):
+            return False
+        num_local_tokens = req_status.num_locally_computed_tokens
+        if not self._should_fetch(
+            req_status.req.num_prompt_tokens, num_local_tokens, best_case
+        ):
+            return True
+        end = time.monotonic()
+        self._next_early_check[request_id] = (
+            end + (end - start) / _MAX_EARLY_CHECK_SHARE
+        )
+        return False
+
+    def _probe_is_due(self) -> bool:
+        """The storage speed is measured from the controller's own fetches. Without
+        them it would keep its last value, even if the storage is faster now."""
+        if any(request.ready_at is None for request in self._waiting.values()):
+            return False
+        idle_since = max(self._storage.idle_since(), self._last_probe)
+        wait = _PROBE_AFTER_S * self._probe_backoff
+        return time.monotonic() - idle_since >= wait
+
+    def _start_probe(
+        self, request_id: str, num_local_tokens: int, prefix: _StoredPrefix
+    ) -> _StoredPrefix:
+        """Return the part of the prefix to read: about _PROBE_BYTES."""
+        self._probe_backoff = min(_MAX_PROBE_BACKOFF, 2 * self._probe_backoff)
+        self._last_probe = time.monotonic()
+        self._storage.start_probe(request_id)
+        if self._window_groups:
+            return prefix  # can resume only at its end
+        chunk_bytes = len(self._group_configs) * self._storage_tier.block_size_bytes
+        num_chunks = math.ceil(_PROBE_BYTES / chunk_bytes)
+        start = num_local_tokens // self._tokens_per_chunk
+        end = (start + num_chunks) * self._tokens_per_chunk
+        if end >= prefix.end:
+            return prefix
+        return _StoredPrefix(end, float(num_chunks * chunk_bytes))
+
+    def _find_stored_prefix(self, req_status: "RequestOffloadState") -> _StoredPrefix:
         """Find how much of the prompt is stored, without loading anything."""
         num_local_tokens = req_status.num_locally_computed_tokens
         # The last prompt token is always computed, to sample the next one.
@@ -272,18 +356,17 @@ class FetchOrRecomputeController:
         context = req_status.req_context
         in_cpu: set[int] = set()
 
-        def prefix(boundary: int) -> _StoredPrefix:
+        def prefix(boundary: int, is_known: bool) -> _StoredPrefix:
             tokens = boundary * self._tokens_per_chunk
             if tokens - num_local_tokens < self._tokens_per_chunk:
-                return _StoredPrefix(num_local_tokens, 0.0)
+                return _StoredPrefix(num_local_tokens, 0.0, is_known)
             num_chunks = 0
             for group in self._group_configs:
                 window = group.load_window_size_in_chunks(tokens)
                 first = start if window is None else max(start, boundary - window)
                 num_chunks += len(set(range(first, boundary)) - in_cpu)
-            return _StoredPrefix(
-                tokens, float(num_chunks * self._storage_tier.block_size_bytes)
-            )
+            read_bytes = float(num_chunks * self._storage_tier.block_size_bytes)
+            return _StoredPrefix(tokens, read_bytes, is_known)
 
         keys = req_status.group_states[self._prefix_group].offload_keys
         boundary = start
@@ -297,17 +380,11 @@ class FetchOrRecomputeController:
             pending |= result is LookupResult.RETRY
             boundary = i + 1
 
-        if not pending and self._window_groups:
+        if pending:
+            return prefix(end, is_known=False)
+        if self._window_groups:
             boundary = self._last_window_boundary(req_status, start, boundary)
-        if not pending:
-            return prefix(boundary)
-        waiting_since = req_status.deferred_lookup_start_time
-        if (
-            waiting_since is not None
-            and time.monotonic() - waiting_since > self._config.lookup_timeout_seconds
-        ):
-            return prefix(end)
-        return None
+        return prefix(boundary, is_known=True)
 
     def _last_window_boundary(
         self, req_status: "RequestOffloadState", start: int, end: int
@@ -389,9 +466,6 @@ class FetchOrRecomputeController:
             fetch_seconds,
             recompute_seconds,
         )
-        if prefix.read_bytes and self._num_initial_fetches < _NUM_INITIAL_FETCHES:
-            self._num_initial_fetches += 1
-            return True
         return fetch_seconds <= recompute_seconds
 
     def _arrivals(self, sizes: list) -> Arrivals | None:

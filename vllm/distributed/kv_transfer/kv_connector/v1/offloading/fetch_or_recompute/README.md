@@ -68,7 +68,7 @@ sequenceDiagram
     end
 ```
 
-The decision is made once per request and does not change later. It is all or nothing: load everything that is stored, or nothing.
+The decision is made once per request and does not change later. It is all or nothing: load everything that is stored, or nothing. The only exception is a probe, which reads a part to measure the storage speed (see [below](#storage-a-few-reads-share-the-speed)).
 
 ```mermaid
 flowchart LR
@@ -78,14 +78,16 @@ flowchart LR
     F -- yes --> L["Fetch<br/>read k, compute n - k"]
     F -- no --> M["Simulate fetch<br/>and recompute"]
     M --> C{"Compare the sums<br/>of finish times"}
-    C -- "recompute is lower" --> R
+    C -- "recompute is lower" --> P{"No read for<br/>2 minutes?"}
+    P -- no --> R
+    P -- yes --> B["Probe<br/>read about 1 GB, compute the rest"]
     C -- "fetch is lower, or a tie" --> L
     classDef fetch fill:#DDE9F8,stroke:#1F66C1,color:#14213D
     classDef rec fill:#FBE6DA,stroke:#C2521B,color:#14213D
     classDef ctl fill:#D9EFEA,stroke:#0B7A67,color:#14213D
-    class L fetch
+    class L,B fetch
     class R rec
-    class M,C ctl
+    class M,C,P ctl
 ```
 
 ```python
@@ -107,7 +109,11 @@ def decide(request):
     read_done = simulate_reads(reads, speeds)
     recompute = simulate_prefills(prefills + [all n tokens], read_done, speeds)
 
-    return RECOMPUTE if sum(recompute) < sum(fetch) else FETCH
+    if sum(fetch) <= sum(recompute):
+        return FETCH
+    if storage.idle_for(2 minutes):         # is the measured speed still right?
+        return FETCH the first 1 GB
+    return RECOMPUTE
 ```
 
 `fetch` and `recompute` hold one finish time for every request that waits for its prefill, plus the new one. The storage comes first, because a fetched request can use the GPU only after its read.
@@ -157,6 +163,8 @@ Some models also have sliding-window or Mamba layers, which can resume only at c
 
 The lookup runs in the background, so the request waits in the queue until the storage has answered. After 2 s without an answer, the controller assumes that the whole prompt is stored.
 
+A slow storage is also slow to answer, and then the wait can be for nothing. So while there is no answer, the controller already compares the two futures for the best case, in which the whole prompt is stored. If recomputing wins even then, the request is recomputed at once. The check is repeated until the answer is there, and may take 1/40 of the waiting time.
+
 ### Storage: a few reads share the speed
 
 The file-system tier splits a read over its I/O threads. Reads start in order while threads are free, and the active ones share the speed equally. With 16 read and 16 write threads, usually two large reads run at once. Threads that are busy with writes are subtracted.
@@ -180,6 +188,8 @@ def simulate_reads(reads, speed, max_concurrent):
 Example: two reads share 4 GB/s. R1 (4 GB) and R2 (6 GB) start, R3 (4 GB) and R4 (3 GB) wait. R1 ends at 2 s, R2 at 3 s, R3 at 4 s and R4 at 4.25 s.
 
 The speed counts only the time in which at least one read was running. If fewer than three reads ended in the last 2 minutes, a slowly moving average over all earlier reads is used.
+
+**Probes.** The speed comes from the controller's own reads. If the storage was slow for a moment, the controller stops fetching, and then nothing would tell it that the storage is fast again. So after 2 minutes without a read, one request that would be recomputed reads about 1 GB of its stored part and computes the rest. The speed of this read counts until there are three other recent reads. Each probe doubles the wait for the next one, up to 8 minutes; a normal fetch sets it back to 2 minutes. Models with sliding-window or Mamba layers can resume only at the end of the stored part, so their probe reads all of it.
 
 ### GPU: replay the engine step by step
 
@@ -289,7 +299,7 @@ Setups that it does not support stop at startup with an error: no file-system ti
 ## Limits
 
 - **It needs a queue to win.** When few requests overlap, a good fixed length limit is just as fast.
-- **It learns with a delay.** It looks back 2 minutes. After a sudden change of the storage speed, its first decisions use old numbers.
+- **It learns with a delay.** It looks back 2 minutes. After a sudden change of the storage speed, its first decisions use old numbers. If it has stopped fetching, it notices a faster storage only with the next probe, after 2 to 8 minutes.
 - **It sees only prefill.** It lowers the time to first token. The time to write the answer is not in the sum.
 - **It sees only its own engine.** If several engines share the storage, each one notices the others only through a lower storage speed.
 - **The GPU simulation is a simplification.** It assumes that prompts are cut exactly at the two token limits. Models whose prompts vLLM cuts at other places are predicted less well, and so is `long_prefill_token_threshold_adaptive`, which it does not model.
